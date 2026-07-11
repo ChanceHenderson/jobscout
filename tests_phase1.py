@@ -1,0 +1,68 @@
+"""Non-interactive smoke tests for phase 1: models, db, profile round-trip."""
+import json, tempfile, os
+from jobscout.models import Profile, SkillEntry, ExperienceEntry, Listing
+from jobscout.db import Database
+
+def test_profile_roundtrip():
+    p = Profile(name="Test User", narrative="Senior data engineer, 10y.",
+                skills=[SkillEntry("python", 5), SkillEntry("sql", 4, enjoys=False)],
+                experiences=[ExperienceEntry("Data Engineer", "Acme", 4.0, "built pipelines")],
+                target_titles=["Senior Data Engineer"], min_salary=150000,
+                arrangements=["remote"], search_terms=["data engineer"])
+    p2 = Profile.from_json(p.to_json())
+    assert p2.name == "Test User"
+    assert p2.skills[0].name == "python" and p2.skills[0].proficiency == 5
+    assert p2.experiences[0].company == "Acme"
+    print("profile roundtrip OK")
+
+def test_db():
+    fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
+    with Database(path) as db:
+        assert db.load_profile() is None
+        p = Profile(name="Test", target_titles=["SWE"], min_salary=120000)
+        db.save_profile(p)
+        loaded = db.load_profile()
+        assert loaded.name == "Test" and loaded.min_salary == 120000
+
+        # versioning: second save creates new version, latest wins
+        loaded.min_salary = 130000
+        db.save_profile(loaded)
+        assert db.load_profile().min_salary == 130000
+
+        # listings
+        l1 = Listing(company="Acme", title="SWE", description="Build things.",
+                     url="https://boards.example/acme/1", source="greenhouse",
+                     salary_min=140000, salary_max=170000)
+        id1, new = db.upsert_listing(l1)
+        assert new
+        # same URL upsert refreshes, doesn't duplicate
+        id1b, new2 = db.upsert_listing(l1)
+        assert id1b == id1 and not new2
+
+        # duplicate from another source folds in
+        l2 = Listing(company="Acme Inc", title="Software Engineer",
+                     description="Build things.", url="https://agg.example/j/99",
+                     source="adzuna")
+        db.merge_duplicate(id1, l2)
+        got = db.get_listing(id1)
+        assert "https://agg.example/j/99" in got.alt_urls
+        assert got.salary_min == 140000  # canonical salary kept
+
+        # scoring + feedback
+        db.update_score(id1, 0.87, {"skills": 0.9, "salary": 1.0}, "Strong match")
+        db.add_feedback(id1, "interested", "love the stack")
+        fb = db.unprocessed_feedback()
+        assert len(fb) == 1 and fb[0]["verdict"] == "interested"
+        db.mark_feedback_processed([fb[0]["id"]])
+        assert not db.unprocessed_feedback()
+        assert db.get_listing(id1).status == "interested"
+
+        # runs bookkeeping
+        rid = db.start_run("greenhouse")
+        db.finish_run(rid, fetched=10, inserted=8, merged=2)
+    os.unlink(path)
+    print("db OK")
+
+test_profile_roundtrip()
+test_db()
+print("ALL PHASE 1 TESTS PASSED")

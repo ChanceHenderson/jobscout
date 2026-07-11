@@ -1,0 +1,293 @@
+"""SQLite persistence for JobScout.
+
+Design notes:
+- The profile lives in a versioned table (one JSON row per revision) so the
+  feedback loop can update it without losing history.
+- Listings are stored normalized; duplicate postings found on other sources
+  are folded into `alt_urls` on the canonical row rather than inserted again.
+- Feedback rows capture thumbs up/down + free-text reasons; the learning
+  step reads unprocessed feedback and adjusts profile keyword weights.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from .models import Listing, Profile
+
+DEFAULT_DB = Path("jobscout.db")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS profile_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS listings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    url TEXT NOT NULL UNIQUE,
+    source TEXT NOT NULL,
+    location TEXT DEFAULT '',
+    arrangement TEXT DEFAULT 'unknown',
+    salary_min INTEGER,
+    salary_max INTEGER,
+    salary_currency TEXT DEFAULT 'USD',
+    salary_raw TEXT DEFAULT '',
+    posted_at TEXT,
+    first_seen TEXT NOT NULL,
+    alt_urls TEXT DEFAULT '[]',
+    score REAL,
+    score_breakdown TEXT DEFAULT '{}',
+    rationale TEXT DEFAULT '',
+    status TEXT DEFAULT 'new'
+);
+CREATE INDEX IF NOT EXISTS idx_listings_company ON listings(company);
+CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status);
+CREATE INDEX IF NOT EXISTS idx_listings_score ON listings(score);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_id INTEGER NOT NULL REFERENCES listings(id),
+    verdict TEXT NOT NULL,            -- interested | rejected
+    reason TEXT DEFAULT '',           -- free text, optional
+    created_at TEXT NOT NULL,
+    processed INTEGER DEFAULT 0       -- consumed by the learning step yet?
+);
+
+CREATE TABLE IF NOT EXISTS companies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ats TEXT NOT NULL,                -- greenhouse | lever | ashby | smartrecruiters
+    slug TEXT NOT NULL,               -- board identifier used in the ATS URL
+    name TEXT DEFAULT '',
+    active INTEGER DEFAULT 1,         -- 0 = skip when crawling
+    added_at TEXT NOT NULL,
+    UNIQUE(ats, slug)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    source TEXT NOT NULL,
+    fetched INTEGER DEFAULT 0,
+    inserted INTEGER DEFAULT 0,
+    merged INTEGER DEFAULT 0,         -- folded into existing rows as dupes
+    errors TEXT DEFAULT ''
+);
+"""
+
+
+class Database:
+    def __init__(self, path: Path | str = DEFAULT_DB):
+        self.path = Path(path)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "Database":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ---------- profile ----------
+
+    def save_profile(self, profile: Profile) -> int:
+        profile.updated_at = datetime.now(timezone.utc).isoformat()
+        cur = self.conn.execute(
+            "INSERT INTO profile_versions (created_at, data) VALUES (?, ?)",
+            (profile.updated_at, profile.to_json()),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def load_profile(self) -> Optional[Profile]:
+        row = self.conn.execute(
+            "SELECT data FROM profile_versions ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return Profile.from_json(row["data"]) if row else None
+
+    # ---------- listings ----------
+
+    def upsert_listing(self, listing: Listing) -> tuple[int, bool]:
+        """Insert a listing; if the exact URL already exists, refresh mutable
+        fields. Returns (row_id, inserted_new)."""
+        existing = self.conn.execute(
+            "SELECT id FROM listings WHERE url = ?", (listing.url,)
+        ).fetchone()
+        if existing:
+            self.conn.execute(
+                "UPDATE listings SET description=?, salary_min=?, salary_max=?, "
+                "salary_raw=?, arrangement=?, location=? WHERE id=?",
+                (listing.description, listing.salary_min, listing.salary_max,
+                 listing.salary_raw, listing.arrangement, listing.location,
+                 existing["id"]),
+            )
+            self.conn.commit()
+            return existing["id"], False
+        d = asdict(listing)
+        d.pop("listing_id")
+        d["alt_urls"] = json.dumps(d["alt_urls"])
+        d["score_breakdown"] = json.dumps(d["score_breakdown"])
+        cols = ", ".join(d)
+        marks = ", ".join("?" for _ in d)
+        cur = self.conn.execute(
+            f"INSERT INTO listings ({cols}) VALUES ({marks})", tuple(d.values())
+        )
+        self.conn.commit()
+        return cur.lastrowid, True
+
+    def merge_duplicate(self, canonical_id: int, dup: Listing) -> None:
+        """Fold a duplicate posting into an existing canonical row."""
+        row = self.conn.execute(
+            "SELECT alt_urls, salary_min, url FROM listings WHERE id=?",
+            (canonical_id,),
+        ).fetchone()
+        alts = set(json.loads(row["alt_urls"]))
+        if dup.url != row["url"]:
+            alts.add(dup.url)
+        updates = {"alt_urls": json.dumps(sorted(alts))}
+        # a duplicate sometimes carries salary the canonical lacks
+        if row["salary_min"] is None and dup.salary_min is not None:
+            updates["salary_min"] = dup.salary_min
+            updates["salary_max"] = dup.salary_max
+            updates["salary_raw"] = dup.salary_raw
+        sets = ", ".join(f"{k}=?" for k in updates)
+        self.conn.execute(
+            f"UPDATE listings SET {sets} WHERE id=?",
+            (*updates.values(), canonical_id),
+        )
+        self.conn.commit()
+
+    def _row_to_listing(self, row: sqlite3.Row) -> Listing:
+        d = dict(row)
+        d["listing_id"] = d.pop("id")
+        d["alt_urls"] = json.loads(d["alt_urls"] or "[]")
+        d["score_breakdown"] = json.loads(d["score_breakdown"] or "{}")
+        return Listing(**d)
+
+    def get_listing(self, listing_id: int) -> Optional[Listing]:
+        row = self.conn.execute(
+            "SELECT * FROM listings WHERE id=?", (listing_id,)
+        ).fetchone()
+        return self._row_to_listing(row) if row else None
+
+    def all_listings(self, status: Optional[str] = None) -> list[Listing]:
+        if status:
+            rows = self.conn.execute(
+                "SELECT * FROM listings WHERE status=? ORDER BY score DESC NULLS LAST",
+                (status,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM listings ORDER BY score DESC NULLS LAST"
+            ).fetchall()
+        return [self._row_to_listing(r) for r in rows]
+
+    def update_score(self, listing_id: int, score: float,
+                     breakdown: dict, rationale: str = "") -> None:
+        self.conn.execute(
+            "UPDATE listings SET score=?, score_breakdown=?, rationale=? WHERE id=?",
+            (score, json.dumps(breakdown), rationale, listing_id),
+        )
+        self.conn.commit()
+
+    def set_status(self, listing_id: int, status: str) -> None:
+        self.conn.execute(
+            "UPDATE listings SET status=? WHERE id=?", (status, listing_id)
+        )
+        self.conn.commit()
+
+    # ---------- feedback ----------
+
+    def add_feedback(self, listing_id: int, verdict: str, reason: str = "") -> int:
+        cur = self.conn.execute(
+            "INSERT INTO feedback (listing_id, verdict, reason, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (listing_id, verdict, reason, datetime.now(timezone.utc).isoformat()),
+        )
+        self.set_status(listing_id, verdict)
+        self.conn.commit()
+        return cur.lastrowid
+
+    def unprocessed_feedback(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT f.*, l.title, l.company, l.description FROM feedback f "
+            "JOIN listings l ON l.id = f.listing_id WHERE f.processed = 0"
+        ).fetchall()
+
+    def mark_feedback_processed(self, ids: list[int]) -> None:
+        self.conn.executemany(
+            "UPDATE feedback SET processed=1 WHERE id=?", [(i,) for i in ids]
+        )
+        self.conn.commit()
+
+    # ---------- companies (ATS crawl registry) ----------
+
+    def add_company(self, ats: str, slug: str, name: str = "") -> bool:
+        """Register a company board. Returns False if already present."""
+        try:
+            self.conn.execute(
+                "INSERT INTO companies (ats, slug, name, added_at) "
+                "VALUES (?, ?, ?, ?)",
+                (ats, slug.strip(), name,
+                 datetime.now(timezone.utc).isoformat()),
+            )
+            self.conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def companies(self, ats: Optional[str] = None,
+                  active_only: bool = True) -> list[dict]:
+        sql = "SELECT * FROM companies"
+        clauses, params = [], []
+        if ats:
+            clauses.append("ats=?")
+            params.append(ats)
+        if active_only:
+            clauses.append("active=1")
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY ats, slug"
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def set_company_active(self, ats: str, slug: str, active: bool) -> bool:
+        cur = self.conn.execute(
+            "UPDATE companies SET active=? WHERE ats=? AND slug=?",
+            (1 if active else 0, ats, slug),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    # ---------- runs ----------
+
+    def start_run(self, source: str) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO runs (started_at, source) VALUES (?, ?)",
+            (datetime.now(timezone.utc).isoformat(), source),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def finish_run(self, run_id: int, fetched: int, inserted: int,
+                   merged: int, errors: str = "") -> None:
+        self.conn.execute(
+            "UPDATE runs SET finished_at=?, fetched=?, inserted=?, merged=?, errors=? "
+            "WHERE id=?",
+            (datetime.now(timezone.utc).isoformat(), fetched, inserted,
+             merged, errors, run_id),
+        )
+        self.conn.commit()

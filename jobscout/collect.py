@@ -1,0 +1,82 @@
+"""Collection orchestrator: run source adapters, store what they return.
+
+Each source runs independently and records a row in `runs`; an adapter
+blowing up (missing credentials, network down, site blocking) is captured
+as that run's error and the next source still executes. Cross-source dedup
+is phase 3 — here only exact-URL upserts collapse repeats.
+"""
+from __future__ import annotations
+
+import traceback
+from dataclasses import dataclass, field
+
+from .db import Database
+from .models import Profile
+from .sources import ADAPTERS, ATS_SOURCES
+from .sources.base import PoliteSession, SearchQuery
+
+
+@dataclass
+class SourceResult:
+    source: str
+    fetched: int = 0
+    inserted: int = 0
+    refreshed: int = 0
+    error: str = ""
+
+
+@dataclass
+class CollectReport:
+    results: list[SourceResult] = field(default_factory=list)
+
+    def summary(self) -> str:
+        lines = []
+        for r in self.results:
+            if r.error:
+                lines.append(f"  {r.source:16s} ERROR: {r.error}")
+            else:
+                lines.append(f"  {r.source:16s} fetched {r.fetched:4d}  "
+                             f"new {r.inserted:4d}  refreshed {r.refreshed:4d}")
+        total_new = sum(r.inserted for r in self.results)
+        lines.append(f"Total new listings: {total_new}")
+        return "\n".join(lines)
+
+
+def run_collect(db: Database, profile: Profile,
+                sources: list[str] | None = None,
+                max_results: int = 100) -> CollectReport:
+    query = SearchQuery.from_profile(profile, max_results=max_results)
+    http = PoliteSession()  # shared so pacing applies across adapters
+    report = CollectReport()
+
+    for name in sources or list(ADAPTERS):
+        if name not in ADAPTERS:
+            report.results.append(SourceResult(name, error="unknown source"))
+            continue
+        result = SourceResult(name)
+        report.results.append(result)
+
+        companies = db.companies(ats=name) if name in ATS_SOURCES else ()
+        if name in ATS_SOURCES and not companies:
+            result.error = ("no companies registered — "
+                            f"jobscout companies add {name} <slug>")
+            continue
+
+        run_id = db.start_run(name)
+        try:
+            listings = ADAPTERS[name](http).fetch(query, companies)
+            result.fetched = len(listings)
+            for listing in listings:
+                if not listing.url:
+                    continue
+                _, new = db.upsert_listing(listing)
+                if new:
+                    result.inserted += 1
+                else:
+                    result.refreshed += 1
+        except Exception as e:  # noqa: BLE001 — one source must not kill the run
+            result.error = f"{type(e).__name__}: {e}"
+            traceback.print_exc()
+        db.finish_run(run_id, result.fetched, result.inserted,
+                      result.refreshed, result.error)
+    return report

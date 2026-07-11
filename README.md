@@ -1,0 +1,59 @@
+# JobScout
+
+A local job-search assistant that learns your professional profile, collects
+listings from many sources, deduplicates them, scores fit, and learns from
+your feedback. Python does the heavy lifting; a local LLM (Ollama on your
+RTX 3090) handles fuzzy judgment calls; cloud LLM escalation is optional,
+off by default, and budget-capped.
+
+## Status
+- [x] Phase 1 — profile interview, SQLite storage, feedback schema
+- [x] Phase 2 — source adapters (ATS crawlers, Adzuna, JobSpy: Indeed/Google/ZipRecruiter/LinkedIn-guest)
+- [ ] Phase 3 — normalization (salary parsing, remote detection) + dedup
+- [ ] Phase 4 — deterministic + embedding scoring
+- [ ] Phase 5 — review dashboard with thumbs up/down
+- [ ] Phase 6 — Ollama rubric scoring + feedback learning
+- [ ] Phase 7 — optional Claude escalation (flag-gated, budget-capped)
+
+## Install
+```bash
+python -m venv .venv && source .venv/bin/activate   # or .venv\Scripts\activate on Windows
+pip install -e .
+```
+
+For the JobSpy sources (Indeed, Google Jobs, ZipRecruiter, LinkedIn guest):
+```bash
+pip install -e .[collect]
+```
+
+## Use
+```bash
+jobscout profile interview   # answer questions; everything is skippable
+jobscout profile show        # summary of stored profile
+jobscout profile edit        # edit raw JSON in $EDITOR
+
+# register ATS boards to crawl (slug = the company's board id in the URL)
+jobscout companies add greenhouse stripe
+jobscout companies import companies.csv   # lines of: ats,slug[,name]
+jobscout companies list
+
+jobscout collect                          # run every source
+jobscout collect --source greenhouse,adzuna
+jobscout listings --status new            # quick view of what came in
+```
+The database is created as `./jobscout.db` (override with `--db path`).
+Profiles are versioned — every save keeps history.
+
+### Adzuna credentials
+The Adzuna source uses their official free API — register at
+https://developer.adzuna.com/ and put your keys in `secrets.json` in the
+project root (copy `secrets.example.json`; the real file is gitignored).
+`ADZUNA_APP_ID` / `ADZUNA_APP_KEY` / `ADZUNA_COUNTRY` environment
+variables override the file when set. Without credentials the adapter
+reports an error on the run and the other sources proceed normally.
+
+## Notes
+- JobSpy-based sources (Indeed, LinkedIn guest results) are best-effort:
+  they run at polite request rates and may be rate-limited or blocked by the
+  sites. The ATS crawlers and Adzuna API are the reliable backbone.
+- No credentials are ever used for scraping; nothing logs into any site.

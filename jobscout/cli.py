@@ -1,0 +1,206 @@
+"""JobScout command-line interface.
+
+Commands:
+    jobscout profile interview|show|edit     manage your profile
+    jobscout companies add|import|list|disable   ATS crawl registry
+    jobscout collect [--source a,b] [--limit N]  fetch listings
+    jobscout listings [--status new] [--limit N] quick view of stored jobs
+Later phases add: score, serve, learn.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .db import DEFAULT_DB, Database
+from .interview import run_interview, summarize
+from .models import Profile
+
+
+def cmd_profile(args: argparse.Namespace) -> int:
+    with Database(args.db) as db:
+        if args.action == "interview":
+            profile = run_interview(db.load_profile())
+            db.save_profile(profile)
+            print(summarize(profile))
+            return 0
+
+        profile = db.load_profile()
+        if profile is None:
+            print("No profile yet — run: jobscout profile interview")
+            return 1
+
+        if args.action == "show":
+            print(summarize(profile))
+            return 0
+
+        if args.action == "edit":
+            editor = os.environ.get("EDITOR", "nano")
+            with tempfile.NamedTemporaryFile(
+                "w+", suffix=".json", delete=False
+            ) as tf:
+                tf.write(profile.to_json())
+                tmp = tf.name
+            try:
+                subprocess.call([editor, tmp])
+                edited = Path(tmp).read_text()
+                json.loads(edited)  # validate before saving
+                db.save_profile(Profile.from_json(edited))
+                print("Profile updated.")
+                return 0
+            except json.JSONDecodeError as e:
+                print(f"Invalid JSON, profile NOT saved: {e}")
+                return 1
+            finally:
+                os.unlink(tmp)
+    return 1
+
+
+def cmd_companies(args: argparse.Namespace) -> int:
+    from .sources import ATS_SOURCES
+    with Database(args.db) as db:
+        if args.action == "add":
+            if args.ats not in ATS_SOURCES:
+                print(f"Unknown ATS '{args.ats}'. One of: {', '.join(ATS_SOURCES)}")
+                return 1
+            if not args.slug:
+                print("Usage: jobscout companies add <ats> <slug> [--name NAME]")
+                return 1
+            if db.add_company(args.ats, args.slug, args.name or ""):
+                print(f"Added {args.ats}:{args.slug}")
+            else:
+                print(f"{args.ats}:{args.slug} already registered")
+            return 0
+
+        if args.action == "import":
+            # file of lines: ats,slug[,name]  (# comments and blanks ok)
+            path = args.ats  # positionally: companies import <file>
+            if not path or not Path(path).exists():
+                print("Usage: jobscout companies import <file.csv>")
+                return 1
+            added = skipped = bad = 0
+            for line in Path(path).read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 2 or parts[0] not in ATS_SOURCES:
+                    bad += 1
+                    continue
+                name = parts[2] if len(parts) > 2 else ""
+                if db.add_company(parts[0], parts[1], name):
+                    added += 1
+                else:
+                    skipped += 1
+            print(f"Imported {added} companies "
+                  f"({skipped} already present, {bad} bad lines)")
+            return 0
+
+        if args.action == "list":
+            rows = db.companies(active_only=False)
+            if not rows:
+                print("No companies registered. jobscout companies add <ats> <slug>")
+                return 0
+            for r in rows:
+                flag = "" if r["active"] else "  [disabled]"
+                label = f" — {r['name']}" if r["name"] else ""
+                print(f"{r['ats']:16s} {r['slug']}{label}{flag}")
+            return 0
+
+        if args.action in ("disable", "enable"):
+            if not args.slug:
+                print(f"Usage: jobscout companies {args.action} <ats> <slug>")
+                return 1
+            ok = db.set_company_active(args.ats, args.slug,
+                                       args.action == "enable")
+            print(f"{args.ats}:{args.slug} {args.action}d" if ok
+                  else f"{args.ats}:{args.slug} not found")
+            return 0 if ok else 1
+    return 1
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    from .collect import run_collect
+    with Database(args.db) as db:
+        profile = db.load_profile()
+        if profile is None:
+            print("No profile yet — run: jobscout profile interview")
+            return 1
+        sources = [s.strip() for s in args.source.split(",")] if args.source else None
+        report = run_collect(db, profile, sources, max_results=args.limit)
+        print(report.summary())
+        return 0
+
+
+def cmd_listings(args: argparse.Namespace) -> int:
+    with Database(args.db) as db:
+        rows = db.all_listings(status=args.status)[: args.limit]
+        if not rows:
+            print("No listings stored. Run: jobscout collect")
+            return 0
+        for l in rows:
+            comp = l.salary_raw or (
+                f"{l.salary_min or '?'}-{l.salary_max or '?'} {l.salary_currency}"
+                if (l.salary_min or l.salary_max) else "—")
+            score = f"{l.score:.2f}" if l.score is not None else " — "
+            print(f"[{l.listing_id:4d}] {score}  {l.company} — {l.title}")
+            print(f"       {l.arrangement:8s} {l.location or '—'}  |  {comp}")
+            print(f"       {l.url}")
+        print(f"\n{len(rows)} shown. Full view arrives with the phase-5 dashboard.")
+        return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="jobscout",
+        description="Local job-search assistant: collect, dedupe, score, review.",
+    )
+    parser.add_argument(
+        "--db", default=str(DEFAULT_DB),
+        help="path to the SQLite database (default: ./jobscout.db)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_profile = sub.add_parser("profile", help="manage your professional profile")
+    p_profile.add_argument("action", choices=["interview", "show", "edit"])
+    p_profile.set_defaults(func=cmd_profile)
+
+    p_comp = sub.add_parser("companies", help="ATS boards to crawl")
+    p_comp.add_argument("action",
+                        choices=["add", "import", "list", "disable", "enable"])
+    p_comp.add_argument("ats", nargs="?", default="",
+                        help="greenhouse | lever | ashby | smartrecruiters")
+    p_comp.add_argument("slug", nargs="?", default="",
+                        help="board slug (or file path for import)")
+    p_comp.add_argument("--name", default="", help="display name")
+    p_comp.set_defaults(func=cmd_companies)
+
+    p_collect = sub.add_parser("collect", help="fetch listings from all sources")
+    p_collect.add_argument("--source", default="",
+                           help="comma-separated subset, e.g. greenhouse,adzuna")
+    p_collect.add_argument("--limit", type=int, default=100,
+                           help="max results per aggregator search term")
+    p_collect.set_defaults(func=cmd_collect)
+
+    p_list = sub.add_parser("listings", help="quick view of stored listings")
+    p_list.add_argument("--status", default=None,
+                        help="filter: new | presented | interested | rejected")
+    p_list.add_argument("--limit", type=int, default=25)
+    p_list.set_defaults(func=cmd_listings)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

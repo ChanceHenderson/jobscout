@@ -1,0 +1,104 @@
+"""JobSpy adapter: Indeed, Google Jobs, ZipRecruiter, and LinkedIn guest
+results via the python-jobspy library.
+
+Best-effort by design (agreed policy): polite volume, no auth, no
+countermeasure evasion. These sites may rate-limit or block; failures here
+are logged on the run and never abort collection. Imported lazily so the
+rest of JobScout works without the heavy dependency —
+    pip install -e .[collect]
+"""
+from __future__ import annotations
+
+import math
+from typing import Iterable
+
+from ..models import Listing
+from .base import SearchQuery, SourceAdapter, detect_arrangement
+
+# one adapter, several upstream boards
+SITES = ["indeed", "google", "zip_recruiter", "linkedin"]
+
+HOURS_OLD = 72          # only recent postings; collection runs are frequent
+RESULTS_PER_SITE = 25   # per search term — keep volume polite
+
+
+def _annualize(amount, interval: str):
+    if amount is None:
+        return None
+    mult = {"hourly": 2080, "daily": 260, "weekly": 52, "monthly": 12}.get(
+        (interval or "").lower(), 1)
+    return int(amount * mult)
+
+
+class JobSpyAdapter(SourceAdapter):
+    name = "jobspy"
+
+    def fetch(self, query: SearchQuery,
+              companies: Iterable[dict] = ()) -> list[Listing]:
+        try:
+            from jobspy import scrape_jobs
+        except ImportError as e:
+            raise RuntimeError(
+                "python-jobspy not installed — pip install -e .[collect]") from e
+
+        location = query.locations[0] if query.locations else "USA"
+        out: list[Listing] = []
+        seen: set[str] = set()
+        for term in query.terms or [""]:
+            try:
+                df = scrape_jobs(
+                    site_name=SITES,
+                    search_term=term,
+                    google_search_term=f"{term} jobs in {location}",
+                    location=location,
+                    results_wanted=RESULTS_PER_SITE,
+                    hours_old=HOURS_OLD,
+                    is_remote=query.remote_ok and not query.locations,
+                    country_indeed="USA",
+                    verbose=0,
+                )
+            except Exception:
+                continue  # one term/site failing must not kill the run
+            for row in df.to_dict("records"):
+                url = row.get("job_url") or ""
+                if not url or url in seen:
+                    continue
+                seen.add(url)
+                interval = row.get("interval") or ""
+                salary_min = _annualize(_num(row.get("min_amount")), interval)
+                salary_max = _annualize(_num(row.get("max_amount")), interval)
+                salary_raw = ""
+                if salary_min or salary_max:
+                    salary_raw = (f"{row.get('min_amount')}-{row.get('max_amount')} "
+                                  f"{row.get('currency') or 'USD'} {interval}").strip()
+                loc = row.get("location") or ""
+                title = row.get("title") or ""
+                arrangement = ("remote" if row.get("is_remote")
+                               else detect_arrangement(str(loc), title))
+                site = row.get("site") or self.name
+                out.append(Listing(
+                    company=row.get("company") or "",
+                    title=title,
+                    description=row.get("description") or "",
+                    url=url,
+                    source=f"{self.name}:{site}",
+                    location=str(loc),
+                    arrangement=arrangement,
+                    salary_min=salary_min,
+                    salary_max=salary_max,
+                    salary_currency=row.get("currency") or "USD",
+                    salary_raw=salary_raw,
+                    posted_at=str(row["date_posted"]) if row.get("date_posted") else None,
+                ))
+        return out
+
+
+def _num(v):
+    """pandas hands back NaN floats for missing amounts."""
+    if v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) else f

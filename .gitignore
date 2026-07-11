@@ -1,0 +1,17 @@
+# credentials — never commit
+secrets.json
+
+# machine-local tool settings
+.claude/settings.local.json
+
+# local data
+*.db
+*.db-journal
+
+# python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/

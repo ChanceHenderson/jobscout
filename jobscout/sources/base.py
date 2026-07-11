@@ -1,0 +1,144 @@
+"""Shared plumbing for source adapters: polite HTTP, query shape, and the
+light text helpers every adapter needs (HTML stripping, title matching,
+arrangement detection). Heavier normalization lands in phase 3."""
+from __future__ import annotations
+
+import html
+import re
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Iterable, Optional
+
+import requests
+
+from ..models import Listing, Profile
+
+USER_AGENT = "JobScout/0.1 (personal job-search tool; single user; low volume)"
+
+# per-host request pacing; ATS APIs are permissive but we stay polite anyway
+MIN_REQUEST_INTERVAL = 1.0   # seconds between requests to the same host
+MAX_RETRIES = 3
+BACKOFF_BASE = 5.0           # 5s, 10s, 20s on 429/5xx
+
+
+@dataclass
+class SearchQuery:
+    """What the orchestrator asks a source for, derived from the profile."""
+    terms: list[str] = field(default_factory=list)
+    locations: list[str] = field(default_factory=list)
+    remote_ok: bool = True
+    max_results: int = 100    # per source, aggregators only
+
+    @classmethod
+    def from_profile(cls, profile: Profile, max_results: int = 100) -> "SearchQuery":
+        return cls(
+            terms=profile.search_terms or profile.target_titles,
+            locations=profile.locations,
+            remote_ok="remote" in profile.arrangements,
+            max_results=max_results,
+        )
+
+
+class PoliteSession:
+    """requests.Session wrapper: identifies itself, paces per-host, backs off
+    on 429/5xx, and never raises — failures return None so one bad company
+    slug or flaky endpoint can't kill a collect run."""
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers["User-Agent"] = USER_AGENT
+        self._last_request: dict[str, float] = {}
+
+    def _pace(self, url: str) -> None:
+        host = url.split("/")[2] if "://" in url else url
+        elapsed = time.monotonic() - self._last_request.get(host, 0.0)
+        if elapsed < MIN_REQUEST_INTERVAL:
+            time.sleep(MIN_REQUEST_INTERVAL - elapsed)
+        self._last_request[host] = time.monotonic()
+
+    def get_json(self, url: str, params: Optional[dict] = None,
+                 timeout: float = 30.0) -> Optional[dict | list]:
+        for attempt in range(MAX_RETRIES):
+            self._pace(url)
+            try:
+                resp = self.session.get(url, params=params, timeout=timeout)
+            except requests.RequestException:
+                time.sleep(BACKOFF_BASE * (2 ** attempt))
+                continue
+            if resp.status_code == 200:
+                try:
+                    return resp.json()
+                except ValueError:
+                    return None
+            if resp.status_code == 404:
+                return None  # unknown board/company slug — not retryable
+            if resp.status_code in (429, 500, 502, 503, 504):
+                time.sleep(BACKOFF_BASE * (2 ** attempt))
+                continue
+            return None  # other 4xx — give up quietly
+        return None
+
+
+class SourceAdapter(ABC):
+    """One job source. `companies` is only consulted by ATS adapters."""
+    name: str = "base"
+
+    def __init__(self, http: Optional[PoliteSession] = None):
+        self.http = http or PoliteSession()
+
+    @abstractmethod
+    def fetch(self, query: SearchQuery,
+              companies: Iterable[dict] = ()) -> list[Listing]:
+        """Return listings matching the query. Must not raise on per-item
+        failures; collect() records adapter-level errors."""
+
+
+# ---------- text helpers ----------
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"[ \t]+")
+_BLOCK_RE = re.compile(r"</?(p|div|br|li|ul|ol|h[1-6]|tr)[^>]*>", re.I)
+
+
+def strip_html(raw: str) -> str:
+    """HTML → readable plain text. Greenhouse double-escapes entities."""
+    if not raw:
+        return ""
+    text = html.unescape(html.unescape(raw))
+    text = _BLOCK_RE.sub("\n", text)
+    text = _TAG_RE.sub(" ", text)
+    text = _WS_RE.sub(" ", text)
+    lines = [ln.strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def title_matches(title: str, terms: list[str]) -> bool:
+    """True if any search term's words all appear in the title.
+    Empty terms accept everything (aggregators pre-filter server-side)."""
+    if not terms:
+        return True
+    t = title.lower()
+    for term in terms:
+        words = term.lower().split()
+        if words and all(w in t for w in words):
+            return True
+    return False
+
+
+_REMOTE_RE = re.compile(r"\b(fully.?remote|remote.?(first|friendly|only)?|work from home|wfh)\b", re.I)
+_HYBRID_RE = re.compile(r"\bhybrid\b", re.I)
+_ONSITE_RE = re.compile(r"\b(on.?site|in.?office|in.?person)\b", re.I)
+
+
+def detect_arrangement(*texts: str) -> str:
+    """Best-effort remote/hybrid/onsite from location + title text. Checked
+    in priority order; phase 3 refines this with description analysis."""
+    blob = " ".join(t for t in texts if t)
+    if _HYBRID_RE.search(blob):
+        return "hybrid"
+    if _REMOTE_RE.search(blob):
+        return "remote"
+    if _ONSITE_RE.search(blob):
+        return "onsite"
+    return "unknown"
