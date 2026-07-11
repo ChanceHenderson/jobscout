@@ -51,7 +51,14 @@ nav a.active { background: #4a7dff; color: #fff; border-color: #4a7dff; }
 .badge.hybrid { background: #f9a82522; color: #f9a825; }
 .badge.onsite { background: #e5393522; color: #e53935; }
 .meta { font-size: .85rem; opacity: .75; margin: .3rem 0; }
-.rationale { font-size: .85rem; color: #e53935; margin: .3rem 0; }
+.pills { display: flex; gap: .3rem; flex-wrap: wrap; margin: .3rem 0; }
+.pill { font-size: .72rem; padding: .08rem .5rem; border-radius: .8rem;
+        border: 1px solid #8884; opacity: .85; }
+.warn { font-size: .85rem; color: #e53935; margin: .3rem 0; }
+.note { font-size: .88rem; margin: .35rem 0; font-style: italic; }
+.pros, .cons { font-size: .85rem; margin: .15rem 0; }
+.pros li { color: #43a047; } .cons li { color: #e53935; }
+.pros ul, .cons ul { margin: .1rem 0; padding-left: 1.3rem; }
 details { margin: .4rem 0; }
 details summary { cursor: pointer; opacity: .8; font-size: .9rem; }
 details pre { white-space: pre-wrap; font-family: inherit; font-size: .9rem;
@@ -107,8 +114,25 @@ def _render_card(l: Listing) -> str:
         links = " · ".join(f'<a href="{e(u)}" target="_blank">mirror {i+1}</a>'
                            for i, u in enumerate(l.alt_urls))
         alts = f'<div class="alts">also posted at: {links}</div>'
-    rationale = (f'<div class="rationale">⚠ {e(l.rationale)}</div>'
-                 if l.rationale else "")
+
+    # dealbreaker/filter flags stay red; the LLM's overall take is neutral
+    rationale = ""
+    if l.rationale:
+        cls = "warn" if l.rationale.startswith(("dealbreaker", "filtered")) \
+            else "note"
+        prefix = "⚠ " if cls == "warn" else ""
+        rationale = f'<div class="{cls}">{prefix}{e(l.rationale)}</div>'
+    verdict = ""
+    if l.pros:
+        items = "".join(f"<li>{e(p)}</li>" for p in l.pros)
+        verdict += f'<div class="pros"><ul>{items}</ul></div>'
+    if l.cons:
+        items = "".join(f"<li>{e(c)}</li>" for c in l.cons)
+        verdict += f'<div class="cons"><ul>{items}</ul></div>'
+    pills = ""
+    if l.tags:
+        pills = '<div class="pills">' + "".join(
+            f'<span class="pill">{e(t)}</span>' for t in l.tags[:10]) + "</div>"
     return f"""
 <div class="card" id="card-{l.listing_id}">
   <div class="head">
@@ -118,7 +142,9 @@ def _render_card(l: Listing) -> str:
   </div>
   <div class="meta">{e(l.location or "location unknown")} · {e(_fmt_comp(l))}
     · via {e(l.source)}{" · posted " + e(l.posted_at[:10]) if l.posted_at else ""}</div>
+  {pills}
   {rationale}
+  {verdict}
   <details><summary>{first_line}…</summary><pre>{desc}</pre></details>
   <div class="actions">
     <a href="{e(l.url)}" target="_blank"><button>View posting ↗</button></a>
@@ -190,8 +216,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "location": l.location, "arrangement": l.arrangement,
                 "salary_min": l.salary_min, "salary_max": l.salary_max,
                 "salary_raw": l.salary_raw, "url": l.url,
-                "alt_urls": l.alt_urls, "score": l.score,
+                "alt_urls": l.alt_urls, "tags": l.tags, "score": l.score,
                 "score_breakdown": l.score_breakdown, "status": l.status,
+                "rationale": l.rationale, "pros": l.pros, "cons": l.cons,
                 "source": l.source, "posted_at": l.posted_at,
             } for l in rows]
             self._send(200, json.dumps(payload), "application/json")

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from .db import Database
 from .dedup import DedupIndex, ingest, source_priority
 from .models import Profile
-from .normalize import normalize_listing
+from .normalize import hard_filter_reason, normalize_listing
 from .sources import ADAPTERS, ATS_SOURCES
 from .sources.base import PoliteSession, SearchQuery
 
@@ -27,6 +27,7 @@ class SourceResult:
     inserted: int = 0
     refreshed: int = 0
     merged: int = 0
+    filtered: int = 0     # hard-filtered (wrong arrangement, contract, …)
     error: str = ""
 
 
@@ -42,11 +43,14 @@ class CollectReport:
             else:
                 lines.append(f"  {r.source:16s} fetched {r.fetched:4d}  "
                              f"new {r.inserted:4d}  merged {r.merged:4d}  "
-                             f"refreshed {r.refreshed:4d}")
+                             f"refreshed {r.refreshed:4d}  "
+                             f"filtered {r.filtered:4d}")
         total_new = sum(r.inserted for r in self.results)
         total_merged = sum(r.merged for r in self.results)
+        total_filtered = sum(r.filtered for r in self.results)
         lines.append(f"Total: {total_new} new listings, "
-                     f"{total_merged} duplicates merged")
+                     f"{total_merged} duplicates merged, "
+                     f"{total_filtered} hard-filtered")
         return "\n".join(lines)
 
 
@@ -82,7 +86,11 @@ def run_collect(db: Database, profile: Profile,
             for listing in listings:
                 if not listing.url:
                     continue
-                outcome = ingest(db, index, normalize_listing(listing))
+                normalize_listing(listing)
+                if hard_filter_reason(listing, profile):
+                    result.filtered += 1
+                    continue
+                outcome = ingest(db, index, listing)
                 if outcome == "new":
                     result.inserted += 1
                 elif outcome == "merged":

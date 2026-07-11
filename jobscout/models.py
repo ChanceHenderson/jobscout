@@ -44,6 +44,7 @@ class Profile:
     min_salary: Optional[int] = None          # annual, in salary_currency
     salary_currency: str = "USD"
     arrangements: list[str] = field(default_factory=lambda: ["remote", "hybrid", "onsite"])
+    exclude_contract: bool = True             # drop contract/temp roles outright
     locations: list[str] = field(default_factory=list)   # acceptable metros / "US"
     search_terms: list[str] = field(default_factory=list)  # queries fed to sources
     industries_preferred: list[str] = field(default_factory=list)
@@ -87,8 +88,12 @@ class Listing:
     posted_at: Optional[str] = None            # ISO date if the source provides it
     first_seen: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     alt_urls: list[str] = field(default_factory=list)  # duplicate postings elsewhere
+    # source-provided pills: employment type, department, category, etc.
+    tags: list[str] = field(default_factory=list)
     # scoring
     score: Optional[float] = None
     score_breakdown: dict[str, float] = field(default_factory=dict)
     rationale: str = ""                        # LLM-generated fit rationale
+    pros: list[str] = field(default_factory=list)   # LLM strengths (green)
+    cons: list[str] = field(default_factory=list)   # LLM concerns (red)
     status: str = "new"                        # new | presented | interested | rejected | hidden

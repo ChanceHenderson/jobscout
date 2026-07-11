@@ -58,6 +58,12 @@ class SmartRecruitersAdapter(SourceAdapter):
                                    else detect_arrangement(location, title))
                     pid = str(post.get("id", ""))
                     url = f"https://jobs.smartrecruiters.com/{slug}/{pid}"
+                    tags = [(post.get(k) or {}).get("label", "") for k in
+                            ("typeOfEmployment", "experienceLevel",
+                             "department", "industry")]
+                    if loc.get("remote"):
+                        tags.append("Remote")
+                    tags = [t for t in tags if t]
                     out.append(Listing(
                         company=company_name,
                         title=title,
@@ -67,6 +73,7 @@ class SmartRecruitersAdapter(SourceAdapter):
                         location=location,
                         arrangement=arrangement,
                         posted_at=post.get("releasedDate"),
+                        tags=tags,
                     ))
                 offset += PAGE_SIZE
                 if offset >= data.get("totalFound", 0):

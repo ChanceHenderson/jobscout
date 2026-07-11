@@ -69,6 +69,15 @@ project root (copy `secrets.example.json`; the real file is gitignored).
 variables override the file when set. Without credentials the adapter
 reports an error on the run and the other sources proceed normally.
 
+### Hard filters
+Listings that violate stated requirements never reach the list: if your
+profile is remote-only, anything the source marks onsite/hybrid is
+dropped at collection (and swept to Hidden on `score` if already
+stored); contract/temp/freelance roles are dropped unless the profile
+allows them. Listings whose arrangement is genuinely unknown are kept —
+absence of a "Remote" tag isn't evidence, and the LLM judge reads the
+full description.
+
 ## Notes
 - JobSpy-based sources (Indeed, LinkedIn guest results) are best-effort:
   they run at polite request rates and may be rate-limited or blocked by the

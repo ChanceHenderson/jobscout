@@ -35,6 +35,13 @@ class GreenhouseAdapter(SourceAdapter):
                     continue
                 location = (job.get("location") or {}).get("name", "")
                 description = strip_html(job.get("content", ""))
+                tags = [d.get("name", "") for d in job.get("departments") or []]
+                tags += [o.get("name", "") for o in job.get("offices") or []]
+                for meta in job.get("metadata") or []:
+                    val = meta.get("value")
+                    if isinstance(val, str) and 0 < len(val) <= 40:
+                        tags.append(val)
+                tags = [t for t in tags if t]
                 out.append(Listing(
                     company=company_name,
                     title=title,
@@ -44,5 +51,6 @@ class GreenhouseAdapter(SourceAdapter):
                     location=location,
                     arrangement=detect_arrangement(location, title),
                     posted_at=job.get("updated_at"),
+                    tags=tags,
                 ))
         return out

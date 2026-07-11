@@ -76,6 +76,16 @@ class JobSpyAdapter(SourceAdapter):
                 arrangement = ("remote" if row.get("is_remote")
                                else detect_arrangement(str(loc), title))
                 site = row.get("site") or self.name
+                tags = []
+                if row.get("job_type"):
+                    tags += [t.strip().replace("fulltime", "full-time")
+                                     .replace("parttime", "part-time")
+                             for t in str(row["job_type"]).split(",")
+                             if t.strip()]
+                if row.get("is_remote"):
+                    tags.append("Remote")
+                if row.get("company_industry"):
+                    tags.append(str(row["company_industry"]))
                 out.append(Listing(
                     company=row.get("company") or "",
                     title=title,
@@ -89,6 +99,7 @@ class JobSpyAdapter(SourceAdapter):
                     salary_currency=row.get("currency") or "USD",
                     salary_raw=salary_raw,
                     posted_at=str(row["date_posted"]) if row.get("date_posted") else None,
+                    tags=tags,
                 ))
         return out
 

@@ -43,6 +43,11 @@ class AshbyAdapter(SourceAdapter):
                     arrangement = detect_arrangement(location, title)
                 description = job.get("descriptionPlain") or strip_html(
                     job.get("descriptionHtml", ""))
+                tags = [job.get(k, "") for k in
+                        ("department", "team", "employmentType")]
+                if job.get("isRemote"):
+                    tags.append("Remote")
+                tags = [t for t in tags if t]
                 out.append(Listing(
                     company=company_name,
                     title=title,
@@ -53,5 +58,6 @@ class AshbyAdapter(SourceAdapter):
                     arrangement=arrangement,
                     salary_raw=job.get("compensationTierSummary", "") or "",
                     posted_at=job.get("publishedAt"),
+                    tags=tags,
                 ))
         return out

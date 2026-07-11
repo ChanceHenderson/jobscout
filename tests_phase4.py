@@ -138,15 +138,22 @@ def test_pipeline():
                  arrangement="remote")
         bad = L(title="Junior PHP Developer", url="https://x.example/bad",
                 description="WordPress sites. Requires security clearance.",
-                arrangement="onsite", salary_max=60000)
+                arrangement="unknown", salary_max=60000)
+        onsite = L(url="https://x.example/onsite", arrangement="onsite")
         db.upsert_listing(good)
         db.upsert_listing(bad)
+        db.upsert_listing(onsite)
 
         report = score_listings(db, db.load_profile(),
                                 embedder=FakeEmbedder())
         assert report.scored == 2
         assert report.semantic
         assert report.dealbreakers == 1
+        # onsite listing hard-filtered (profile accepts remote/hybrid only)
+        assert report.filtered == 1
+        hidden = [l for l in db.all_listings() if l.status == "hidden"]
+        assert len(hidden) == 1
+        assert hidden[0].rationale == "filtered: onsite, not remote/hybrid"
 
         rows = db.all_listings()
         by_url = {r.url: r for r in rows}

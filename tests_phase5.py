@@ -36,12 +36,15 @@ def main():
         description="Pipelines & warehouses.\nSecond line.",
         url="https://x.example/good", source="greenhouse",
         location="Remote - US", arrangement="remote",
-        salary_min=150000, salary_max=180000))
+        salary_min=150000, salary_max=180000,
+        tags=["Full-Time", "Data Platform", "<i>tag</i>"]))
     id_meh, _ = db.upsert_listing(Listing(
         company="Other <b>Corp</b>", title="Data Analyst",
         description="<script>alert(1)</script> markup in description",
         url="https://x.example/meh?a=1&b=2", source="adzuna"))
-    db.update_score(id_good, 0.87, {"title": 1.0}, "")
+    db.update_score(id_good, 0.87, {"title": 1.0}, "Apply today.",
+                    pros=["strong stack match", "comp above minimum"],
+                    cons=["on-call rotation"])
     db.update_score(id_meh, 0.31, {"title": 0.4}, "dealbreaker: gambling")
     db.merge_duplicate(id_good, Listing(
         company="Acme", title="Senior Data Engineer", description="",
@@ -60,8 +63,17 @@ def main():
         assert "<script>alert(1)</script>" not in page          # escaped
         assert "https://mirror.example/1" in page               # alt url
         assert "USD 150,000" in page                            # comp shown
-        assert "dealbreaker: gambling" in page                  # rationale
         assert "Inbox (2)" in page
+
+        # tags render as escaped pills
+        assert '<span class="pill">Full-Time</span>' in page
+        assert '<span class="pill">&lt;i&gt;tag&lt;/i&gt;</span>' in page
+        # judge verdict split: green pros, red cons, neutral rationale
+        assert '<div class="pros"><ul><li>strong stack match</li>' in page
+        assert '<div class="cons"><ul><li>on-call rotation</li>' in page
+        assert '<div class="note">Apply today.</div>' in page
+        # dealbreaker stays a red warning
+        assert '<div class="warn">⚠ dealbreaker: gambling</div>' in page
 
         # rendering the inbox moved new → presented
         assert {l.status for l in db.all_listings()} == {"presented"}

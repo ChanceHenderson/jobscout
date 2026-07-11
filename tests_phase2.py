@@ -50,6 +50,9 @@ def test_greenhouse():
     http = FakeHttp({"boards-api.greenhouse.io/v1/boards/acme/jobs": {"jobs": [
         {"title": "Staff Data Engineer", "absolute_url": "https://boards.greenhouse.io/acme/jobs/1",
          "location": {"name": "Remote - US"}, "updated_at": "2026-07-01",
+         "departments": [{"name": "Data Platform"}],
+         "offices": [{"name": "Remote"}],
+         "metadata": [{"value": "Full-Time"}],
          "content": "&lt;p&gt;Build &amp;amp; run pipelines&lt;/p&gt;"},
         {"title": "Account Executive", "absolute_url": "https://boards.greenhouse.io/acme/jobs/2",
          "location": {"name": "NYC"}, "content": "sell"},
@@ -60,13 +63,15 @@ def test_greenhouse():
     assert l.company == "Acme" and l.source == "greenhouse"
     assert l.description == "Build & run pipelines"
     assert l.arrangement == "remote"
+    assert l.tags == ["Data Platform", "Remote", "Full-Time"]
     print("greenhouse OK")
 
 
 def test_lever():
     http = FakeHttp({"api.lever.co/v0/postings/acme": [
         {"text": "Data Engineer II", "hostedUrl": "https://jobs.lever.co/acme/abc",
-         "categories": {"location": "Austin, TX"}, "workplaceType": "hybrid",
+         "categories": {"location": "Austin, TX", "commitment": "Full-Time",
+                        "team": "Data"}, "workplaceType": "hybrid",
          "descriptionPlain": "Do data things.", "createdAt": 1751328000000,
          "salaryRange": {"min": 150000, "max": 180000, "currency": "USD",
                           "interval": "per-year-salary"}},
@@ -75,6 +80,7 @@ def test_lever():
     assert len(got) == 1
     l = got[0]
     assert l.arrangement == "hybrid"
+    assert l.tags == ["Full-Time", "Data", "hybrid"]
     assert l.salary_min == 150000 and l.salary_max == 180000
     assert l.posted_at and l.posted_at.startswith("2025-06-30") or l.posted_at.startswith("2025-07-01")
     print("lever OK")
@@ -97,6 +103,7 @@ def test_ashby():
     http = FakeHttp({"api.ashbyhq.com/posting-api/job-board/acme": {"jobs": [
         {"title": "Senior Data Engineer", "jobUrl": "https://jobs.ashbyhq.com/acme/1",
          "location": "San Francisco", "isRemote": True, "isListed": True,
+         "department": "Engineering", "employmentType": "FullTime",
          "descriptionHtml": "<p>ETL at scale</p>",
          "compensationTierSummary": "$170K – $210K",
          "publishedAt": "2026-07-02T00:00:00Z"},
@@ -109,6 +116,7 @@ def test_ashby():
     assert l.arrangement == "remote"
     assert l.description == "ETL at scale"
     assert "170K" in l.salary_raw
+    assert l.tags == ["Engineering", "FullTime", "Remote"]
     print("ashby OK")
 
 
@@ -121,6 +129,8 @@ def test_smartrecruiters():
             {"id": "99", "name": "Lead Data Engineer",
              "location": {"city": "Denver", "region": "CO", "country": "us",
                           "remote": False},
+             "typeOfEmployment": {"label": "Full-time"},
+             "experienceLevel": {"label": "Senior"},
              "releasedDate": "2026-07-03T00:00:00Z"},
             {"id": "98", "name": "Recruiter",
              "location": {"city": "Denver"}},
@@ -131,6 +141,7 @@ def test_smartrecruiters():
     l = got[0]
     assert "Pipelines & warehouses" in l.description and "5 years SQL" in l.description
     assert l.url == "https://jobs.smartrecruiters.com/acme/99"
+    assert l.tags == ["Full-time", "Senior"]
     # detail fetched only for the matching posting: 1 list + 1 detail call
     assert len(http.calls) == 2
     print("smartrecruiters OK")
@@ -165,6 +176,8 @@ def test_adzuna():
         {"title": "Data Engineer", "redirect_url": "https://adzuna.example/j/5",
          "description": "Great <strong>role</strong>",
          "company": {"display_name": "Acme"},
+         "category": {"label": "IT Jobs"},
+         "contract_type": "permanent", "contract_time": "full_time",
          "location": {"display_name": "Chicago, IL"},
          "salary_min": 140000.0, "salary_max": 160000.0,
          "created": "2026-07-04T00:00:00Z"},
@@ -175,6 +188,7 @@ def test_adzuna():
     l = got[0]
     assert l.salary_min == 140000 and l.company == "Acme"
     assert "<strong>" not in l.description
+    assert l.tags == ["IT Jobs", "permanent", "full-time"]
 
     # missing creds must raise (collect() records it as a source error);
     # point the secrets file somewhere empty so real local creds don't leak in

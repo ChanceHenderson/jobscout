@@ -75,8 +75,10 @@ def test_judge():
 
         client = FakeClient(verdicts=[
             {"fit_score": 1.0, "seniority_match": "match",
-             "concerns": [], "rationale": "Apply today."},
+             "strengths": ["perfect stack", "remote"], "concerns": [],
+             "rationale": "Apply today."},
             {"fit_score": 0.2, "seniority_match": "below",
+             "strengths": ["known company"],
              "concerns": ["junior scope", "salary risk"],
              "rationale": "Scope reads junior."},
         ])
@@ -92,11 +94,16 @@ def test_judge():
         assert best.score_breakdown["llm"] == 1.0
         assert best.score_breakdown["mech"] == 0.80
         assert best.rationale == "Apply today."
+        assert best.pros == ["perfect stack", "remote"]
+        assert best.cons == []
 
         mid = db.get_listing(ids["mid"])
         assert mid.score == round(0.55 * 0.60 + JUDGE_BLEND * 0.2, 4)
-        assert "seniority below" in mid.rationale
-        assert "junior scope" in mid.rationale
+        assert mid.rationale == "Scope reads junior."
+        assert mid.pros == ["known company"]
+        # seniority mismatch lands at the top of the cons
+        assert mid.cons == ["seniority: below the candidate's level",
+                            "junior scope", "salary risk"]
 
         # second run skips already-judged listings…
         report2 = judge_listings(db, PROFILE, FakeClient(verdicts=[]), top=5)
@@ -104,7 +111,7 @@ def test_judge():
 
         # …but --rejudge re-blends against the stored mechanical score
         client3 = FakeClient(verdicts=[
-            {"fit_score": 0.5, "seniority_match": "match",
+            {"fit_score": 0.5, "seniority_match": "match", "strengths": [],
              "concerns": [], "rationale": "Meh."}] * 2)
         judge_listings(db, PROFILE, client3, top=5, rejudge=True)
         best = db.get_listing(ids["best"])

@@ -95,6 +95,8 @@ def run_interview(existing: Optional[Profile] = None) -> Profile:
                           ("remote", "hybrid", "onsite")]
     p.locations = _ask_list("Acceptable locations (metros, states, or 'US')") \
         or p.locations
+    p.exclude_contract = not _ask(
+        "Include contract/temp roles? y/n", "n").lower().startswith("y")
     p.industries_preferred = _ask_list("Industries you'd prefer") or p.industries_preferred
     p.industries_excluded = _ask_list("Industries to exclude") or p.industries_excluded
     p.dealbreakers = _ask_list("Any dealbreakers (free text)") or p.dealbreakers

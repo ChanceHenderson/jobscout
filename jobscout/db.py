@@ -44,9 +44,12 @@ CREATE TABLE IF NOT EXISTS listings (
     posted_at TEXT,
     first_seen TEXT NOT NULL,
     alt_urls TEXT DEFAULT '[]',
+    tags TEXT DEFAULT '[]',
     score REAL,
     score_breakdown TEXT DEFAULT '{}',
     rationale TEXT DEFAULT '',
+    pros TEXT DEFAULT '[]',
+    cons TEXT DEFAULT '[]',
     status TEXT DEFAULT 'new'
 );
 CREATE INDEX IF NOT EXISTS idx_listings_company ON listings(company);
@@ -101,7 +104,20 @@ class Database:
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """CREATE TABLE IF NOT EXISTS won't touch existing DBs, so columns
+        added after a table shipped are patched in here."""
+        cols = {r["name"] for r in
+                self.conn.execute("PRAGMA table_info(listings)")}
+        for col, decl in (("tags", "TEXT DEFAULT '[]'"),
+                          ("pros", "TEXT DEFAULT '[]'"),
+                          ("cons", "TEXT DEFAULT '[]'")):
+            if col not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE listings ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         self.conn.close()
@@ -140,16 +156,17 @@ class Database:
         if existing:
             self.conn.execute(
                 "UPDATE listings SET description=?, salary_min=?, salary_max=?, "
-                "salary_raw=?, arrangement=?, location=? WHERE id=?",
+                "salary_raw=?, arrangement=?, location=?, tags=? WHERE id=?",
                 (listing.description, listing.salary_min, listing.salary_max,
                  listing.salary_raw, listing.arrangement, listing.location,
-                 existing["id"]),
+                 json.dumps(listing.tags), existing["id"]),
             )
             self.conn.commit()
             return existing["id"], False
         d = asdict(listing)
         d.pop("listing_id")
-        d["alt_urls"] = json.dumps(d["alt_urls"])
+        for key in ("alt_urls", "tags", "pros", "cons"):
+            d[key] = json.dumps(d[key])
         d["score_breakdown"] = json.dumps(d["score_breakdown"])
         cols = ", ".join(d)
         marks = ", ".join("?" for _ in d)
@@ -171,13 +188,17 @@ class Database:
         ATS rows beat truncated aggregator descriptions)."""
         row = self.conn.execute(
             "SELECT alt_urls, salary_min, url, description, location, "
-            "arrangement FROM listings WHERE id=?",
+            "arrangement, tags FROM listings WHERE id=?",
             (canonical_id,),
         ).fetchone()
         alts = set(json.loads(row["alt_urls"]))
         if dup.url != row["url"]:
             alts.add(dup.url)
         updates = {"alt_urls": json.dumps(sorted(alts))}
+        if dup.tags:
+            merged_tags = list(dict.fromkeys(
+                json.loads(row["tags"] or "[]") + dup.tags))
+            updates["tags"] = json.dumps(merged_tags)
         if row["salary_min"] is None and dup.salary_min is not None:
             updates["salary_min"] = dup.salary_min
             updates["salary_max"] = dup.salary_max
@@ -215,7 +236,8 @@ class Database:
     def _row_to_listing(self, row: sqlite3.Row) -> Listing:
         d = dict(row)
         d["listing_id"] = d.pop("id")
-        d["alt_urls"] = json.loads(d["alt_urls"] or "[]")
+        for key in ("alt_urls", "tags", "pros", "cons"):
+            d[key] = json.loads(d[key] or "[]")
         d["score_breakdown"] = json.loads(d["score_breakdown"] or "{}")
         return Listing(**d)
 
@@ -238,10 +260,26 @@ class Database:
         return [self._row_to_listing(r) for r in rows]
 
     def update_score(self, listing_id: int, score: float,
-                     breakdown: dict, rationale: str = "") -> None:
+                     breakdown: dict, rationale: str = "",
+                     pros: Optional[list[str]] = None,
+                     cons: Optional[list[str]] = None) -> None:
+        sets = "score=?, score_breakdown=?, rationale=?"
+        params: list = [score, json.dumps(breakdown), rationale]
+        if pros is not None:
+            sets += ", pros=?"
+            params.append(json.dumps(pros))
+        if cons is not None:
+            sets += ", cons=?"
+            params.append(json.dumps(cons))
+        params.append(listing_id)
+        self.conn.execute(f"UPDATE listings SET {sets} WHERE id=?", params)
+        self.conn.commit()
+
+    def mark_filtered(self, listing_id: int, reason: str) -> None:
+        """Hard-filtered listing: hidden with the reason on record."""
         self.conn.execute(
-            "UPDATE listings SET score=?, score_breakdown=?, rationale=? WHERE id=?",
-            (score, json.dumps(breakdown), rationale, listing_id),
+            "UPDATE listings SET status='hidden', rationale=? WHERE id=?",
+            (f"filtered: {reason}", listing_id),
         )
         self.conn.commit()
 

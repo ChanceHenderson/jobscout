@@ -26,11 +26,14 @@ JUDGE_SCHEMA = {
         "fit_score": {"type": "number", "minimum": 0, "maximum": 1},
         "seniority_match": {"type": "string",
                             "enum": ["below", "match", "above"]},
+        "strengths": {"type": "array", "items": {"type": "string"},
+                      "maxItems": 4},
         "concerns": {"type": "array", "items": {"type": "string"},
                      "maxItems": 4},
         "rationale": {"type": "string"},
     },
-    "required": ["fit_score", "seniority_match", "concerns", "rationale"],
+    "required": ["fit_score", "seniority_match", "strengths", "concerns",
+                 "rationale"],
 }
 
 
@@ -83,7 +86,8 @@ Description:
 
 Score fit_score from 0 (waste of their time) to 1 (they should apply \
 today). Judge seniority_match relative to the candidate's level. List \
-up to 4 short concerns (missing skills, salary risk, arrangement \
+up to 4 short strengths (why this fits: matching skills, comp, growth) \
+and up to 4 short concerns (missing skills, salary risk, arrangement \
 mismatch, red flags in the posting). Write a 1-2 sentence rationale a \
 busy candidate can act on."""
 
@@ -99,10 +103,11 @@ class JudgeReport:
         lines = [f"Judged {self.judged} listings "
                  f"({self.skipped_judged} already judged, "
                  f"{self.skipped_dealbreaker} dealbreakers skipped)."]
+        # ASCII only: Windows consoles often run cp1252 and choke on arrows
         for new, old, l in self.results:
-            arrow = "↑" if new > old else ("↓" if new < old else "=")
-            lines.append(f"  {old:.2f} → {new:.2f} {arrow}  "
-                         f"[{l.listing_id}] {l.company} — {l.title}")
+            direction = "+" if new > old else ("-" if new < old else "=")
+            lines.append(f"  {old:.2f} -> {new:.2f} {direction}  "
+                         f"[{l.listing_id}] {l.company} - {l.title}")
         return "\n".join(lines)
 
 
@@ -136,14 +141,14 @@ def judge_listings(db: Database, profile: Profile, client: OllamaClient,
         breakdown = dict(l.score_breakdown)
         breakdown["mech"] = round(mech, 4)
         breakdown["llm"] = round(fit, 4)
-        concerns = "; ".join(c for c in verdict.get("concerns", []) if c)
-        rationale = verdict.get("rationale", "").strip()
+        pros = [s.strip() for s in verdict.get("strengths", []) if s.strip()]
+        cons = [c.strip() for c in verdict.get("concerns", []) if c.strip()]
         if verdict.get("seniority_match") != "match":
-            concerns = f"seniority {verdict['seniority_match']}" + \
-                (f"; {concerns}" if concerns else "")
-        if concerns:
-            rationale = f"{rationale} [concerns: {concerns}]"
-        db.update_score(l.listing_id, new_score, breakdown, rationale)
+            cons.insert(0, f"seniority: {verdict['seniority_match']} "
+                           "the candidate's level")
+        rationale = verdict.get("rationale", "").strip()
+        db.update_score(l.listing_id, new_score, breakdown, rationale,
+                        pros=pros, cons=cons)
         report.results.append((new_score, l.score, l))
         report.judged += 1
 

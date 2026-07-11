@@ -7,7 +7,8 @@ import tempfile
 from jobscout.db import Database
 from jobscout.dedup import DedupIndex, ingest, is_duplicate, source_priority
 from jobscout.models import Listing, Profile
-from jobscout.normalize import (normalize_company, normalize_listing,
+from jobscout.normalize import (hard_filter_reason, is_contract,
+                                normalize_company, normalize_listing,
                                 parse_salary, refine_arrangement)
 
 DESC = ("We are hiring a data engineer to build and operate our warehouse, "
@@ -71,7 +72,50 @@ def test_refine_arrangement():
     # explicit source metadata always wins
     l3 = L(arrangement="onsite", description="fully remote btw")
     assert refine_arrangement(l3) == "onsite"
+    # tags fill in an unknown arrangement
+    l4 = L(arrangement="unknown", tags=["Engineering", "Remote"])
+    assert refine_arrangement(l4) == "remote"
+    l5 = L(arrangement="unknown", tags=["Hybrid"])
+    assert refine_arrangement(l5) == "hybrid"
     print("refine_arrangement OK")
+
+
+def test_is_contract():
+    assert is_contract(L(tags=["Contract"]))
+    assert is_contract(L(tags=["Temporary"]))
+    assert is_contract(L(title="Data Engineer (Contract)"))
+    assert is_contract(L(title="Data Engineer - 6 Month Contract"))
+    assert is_contract(L(title="1099 Data Engineer"))
+    assert is_contract(L(description=DESC + " This is a contract position "
+                                            "through December."))
+    assert is_contract(L(description=DESC + " W2 contract, 12 months."))
+    assert is_contract(L(description=DESC + " Contract-to-hire opportunity."))
+    # must not trip on ordinary full-time listings
+    assert not is_contract(L(tags=["Full-Time"]))
+    assert not is_contract(L(description=DESC + " We honor the social "
+                                                "contract with our users."))
+    assert not is_contract(L())
+    print("is_contract OK")
+
+
+def test_hard_filter_reason():
+    remote_only = Profile(arrangements=["remote"], exclude_contract=True)
+    assert hard_filter_reason(L(arrangement="onsite"), remote_only) \
+        == "onsite, not remote"
+    assert hard_filter_reason(L(arrangement="hybrid"), remote_only)
+    assert hard_filter_reason(L(arrangement="remote"), remote_only) == ""
+    # unknown arrangement is not evidence of a violation
+    assert hard_filter_reason(L(arrangement="unknown"), remote_only) == ""
+    # contract exclusion
+    assert hard_filter_reason(L(arrangement="remote", tags=["Contract"]),
+                              remote_only) == "contract/temp role"
+    keeps_contract = Profile(arrangements=["remote"], exclude_contract=False)
+    assert hard_filter_reason(L(arrangement="remote", tags=["Contract"]),
+                              keeps_contract) == ""
+    # permissive profile lets hybrid through
+    flexible = Profile(arrangements=["remote", "hybrid"])
+    assert hard_filter_reason(L(arrangement="hybrid"), flexible) == ""
+    print("hard_filter_reason OK")
 
 
 def test_normalize_listing_fills_salary():
@@ -207,6 +251,9 @@ def test_collect_integration():
                 # unrelated job
                 L(company="Other Corp", title="Data Engineer",
                   source="adzuna", url="https://adzuna.example/2"),
+                # hard-filtered: contract role never lands in the DB
+                L(company="Staffing LLC", title="Data Engineer (Contract)",
+                  source="adzuna", url="https://adzuna.example/3"),
             ]
 
     path = _tmp_db()
@@ -223,8 +270,10 @@ def test_collect_integration():
             by = {r.source: r for r in report.results}
             assert by["fakeats"].inserted == 1
             assert by["fakeagg"].inserted == 1 and by["fakeagg"].merged == 1
+            assert by["fakeagg"].filtered == 1
             rows = db.all_listings()
             assert len(rows) == 2
+            assert not any("Staffing" in r.company for r in rows)
             acme = [r for r in rows if "acme" in r.company.lower()][0]
             assert acme.url == "https://boards.greenhouse.io/acme/1"
             assert acme.alt_urls == ["https://adzuna.example/1"]
@@ -238,6 +287,8 @@ def test_collect_integration():
 test_normalize_company()
 test_parse_salary()
 test_refine_arrangement()
+test_is_contract()
+test_hard_filter_reason()
 test_normalize_listing_fills_salary()
 test_is_duplicate()
 test_source_priority()

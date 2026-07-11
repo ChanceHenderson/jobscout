@@ -36,6 +36,11 @@ class LeverAdapter(SourceAdapter):
                     continue
                 cats = job.get("categories") or {}
                 location = cats.get("location", "") or ""
+                tags = [cats.get(k, "") for k in
+                        ("commitment", "team", "department")]
+                if job.get("workplaceType"):
+                    tags.append(job["workplaceType"])
+                tags = [t for t in tags if t]
                 workplace = (job.get("workplaceType") or "").lower()
                 arrangement = workplace if workplace in (
                     "remote", "hybrid", "onsite") else detect_arrangement(location, title)
@@ -73,5 +78,6 @@ class LeverAdapter(SourceAdapter):
                     salary_currency=currency,
                     salary_raw=salary_raw,
                     posted_at=posted_at,
+                    tags=tags,
                 ))
         return out

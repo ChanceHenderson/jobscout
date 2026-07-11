@@ -22,6 +22,7 @@ from rapidfuzz import fuzz, utils
 
 from .db import Database
 from .models import Listing, Profile
+from .normalize import hard_filter_reason
 
 WEIGHTS = {
     "title": 0.25,
@@ -198,13 +199,16 @@ class ScoreReport:
     scored: int = 0
     semantic: bool = False
     dealbreakers: int = 0
+    filtered: int = 0
     top: list[Listing] = field(default_factory=list)
 
     def summary(self, n: int = 10) -> str:
         mode = "deterministic + semantic" if self.semantic else \
             "deterministic only (pip install -e .[score] for embeddings)"
+        # ASCII only: Windows consoles often run cp1252 and choke on arrows
         lines = [f"Scored {self.scored} listings ({mode}); "
-                 f"{self.dealbreakers} hit a dealbreaker.", ""]
+                 f"{self.dealbreakers} hit a dealbreaker; "
+                 f"{self.filtered} hard-filtered -> hidden.", ""]
         for l in self.top[:n]:
             lines.append(f"  {l.score:.2f}  [{l.listing_id}] "
                          f"{l.company} — {l.title}")
@@ -215,9 +219,21 @@ def score_listings(db: Database, profile: Profile,
                    rescore: bool = False,
                    embedder: Optional[Embedder] = None) -> ScoreReport:
     report = ScoreReport(semantic=embedder is not None)
-    listings = [l for l in db.all_listings()
-                if l.status not in ("rejected", "hidden")
-                and (rescore or l.score is None)]
+    listings = []
+    for l in db.all_listings():
+        if l.status in ("rejected", "hidden"):
+            continue
+        # requirements sweep: catches rows stored before a filter existed
+        # or whose arrangement only became known after a source refresh.
+        # never applied to listings the user already marked interested.
+        if l.status in ("new", "presented"):
+            reason = hard_filter_reason(l, profile)
+            if reason:
+                db.mark_filtered(l.listing_id, reason)
+                report.filtered += 1
+                continue
+        if rescore or l.score is None:
+            listings.append(l)
 
     profile_vec = None
     if embedder is not None:

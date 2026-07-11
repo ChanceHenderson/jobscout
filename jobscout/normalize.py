@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from .models import Listing
+from .models import Listing, Profile
 from .sources.base import detect_arrangement
 
 # ---------- company names ----------
@@ -99,11 +99,15 @@ _STRONG_REMOTE = re.compile(
 
 
 def refine_arrangement(listing: Listing) -> str:
-    """Fill in arrangement from the description when the source metadata
-    didn't say. Strong phrases only — 'collaborate with remote teams' must
-    not flip an onsite job."""
+    """Fill in arrangement from tags and the description when the source
+    metadata didn't say. Strong phrases only — 'collaborate with remote
+    teams' must not flip an onsite job."""
     if listing.arrangement != "unknown":
         return listing.arrangement
+    for tag in listing.tags:
+        detected = detect_arrangement(tag)
+        if detected != "unknown":
+            return detected
     desc = listing.description[:4000]
     if _STRONG_REMOTE.search(desc):
         return "remote"
@@ -111,6 +115,48 @@ def refine_arrangement(listing: Listing) -> str:
     if detected != "unknown":
         return detected
     return "unknown"
+
+
+# ---------- hard filters ----------
+
+_CONTRACT_TAG = re.compile(
+    r"\b(contract|contractor|temporary|temp|freelance|c2c|1099|"
+    r"fixed.?term)\b", re.I)
+_CONTRACT_TITLE = re.compile(
+    r"\b(contract|contractor|c2c|corp.to.corp|1099|freelance|"
+    r"\d+\s*.?\s*(month|mo|week|wk)s?\s+contract)\b", re.I)
+_CONTRACT_DESC = re.compile(
+    r"\b(contract\s+(position|role|opportunity|assignment|basis|duration|"
+    r"length|term)|contract.to.hire|c2c|corp.to.corp|w2\s+contract|"
+    r"1099\s+(contractor|basis|position)|this is a \d+\s*month contract)\b",
+    re.I)
+
+
+def is_contract(listing: Listing) -> bool:
+    """Contract/temp/freelance detection: source tags are authoritative,
+    titles are strong, descriptions need an explicit phrase (a benefits
+    blurb mentioning '401k for contractors' shouldn't trip this)."""
+    if any(_CONTRACT_TAG.search(t) for t in listing.tags):
+        return True
+    if _CONTRACT_TITLE.search(listing.title):
+        return True
+    return bool(_CONTRACT_DESC.search(listing.description[:6000]))
+
+
+def hard_filter_reason(listing: Listing, profile: Profile) -> str:
+    """Reasons a listing should never reach the user's list, per their
+    stated requirements. Empty string = passes.
+
+    Arrangement is only enforced when the source *told us* the mode —
+    an 'unknown' isn't evidence of a violation, and the LLM judge still
+    sees the description."""
+    if (listing.arrangement != "unknown"
+            and profile.arrangements
+            and listing.arrangement not in profile.arrangements):
+        return f"{listing.arrangement}, not {'/'.join(profile.arrangements)}"
+    if profile.exclude_contract and is_contract(listing):
+        return "contract/temp role"
+    return ""
 
 
 # ---------- entry point ----------

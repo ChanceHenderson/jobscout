@@ -63,6 +63,29 @@ def test_db():
     os.unlink(path)
     print("db OK")
 
+def test_migration():
+    """Opening a DB created before tags/pros/cons existed adds the columns."""
+    import sqlite3
+    fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
+    with Database(path) as db:
+        db.upsert_listing(Listing(company="A", title="T", description="d",
+                                  url="https://x.example/1", source="s",
+                                  tags=["Full-Time"]))
+    conn = sqlite3.connect(path)
+    for col in ("tags", "pros", "cons"):
+        conn.execute(f"ALTER TABLE listings DROP COLUMN {col}")
+    conn.commit(); conn.close()
+    with Database(path) as db:   # migration restores the columns
+        got = db.all_listings()[0]
+        assert got.tags == [] and got.pros == [] and got.cons == []
+        db.update_score(got.listing_id, 0.5, {}, "r",
+                        pros=["good"], cons=["bad"])
+        got = db.get_listing(got.listing_id)
+        assert got.pros == ["good"] and got.cons == ["bad"]
+    os.unlink(path)
+    print("migration OK")
+
 test_profile_roundtrip()
 test_db()
+test_migration()
 print("ALL PHASE 1 TESTS PASSED")

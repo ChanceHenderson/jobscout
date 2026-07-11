@@ -62,6 +62,11 @@ class AdzunaAdapter(SourceAdapter):
                     seen.add(url)
                     location = (job.get("location") or {}).get("display_name", "")
                     title = job.get("title", "")
+                    tags = [(job.get("category") or {}).get("label", "")]
+                    for key in ("contract_type", "contract_time"):
+                        if job.get(key):
+                            tags.append(job[key].replace("_", "-"))
+                    tags = [t for t in tags if t]
                     out.append(Listing(
                         company=(job.get("company") or {}).get("display_name", ""),
                         title=strip_html(title),
@@ -73,6 +78,7 @@ class AdzunaAdapter(SourceAdapter):
                         salary_min=int(job["salary_min"]) if job.get("salary_min") else None,
                         salary_max=int(job["salary_max"]) if job.get("salary_max") else None,
                         posted_at=job.get("created"),
+                        tags=tags,
                     ))
                     fetched_for_term += 1
                     if fetched_for_term >= query.max_results:
