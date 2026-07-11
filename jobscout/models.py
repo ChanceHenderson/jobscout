@@ -51,6 +51,9 @@ class Profile:
     dealbreakers: list[str] = field(default_factory=list)  # free-text hard nos
     # learned keyword weights, mutated by the feedback loop: term -> weight
     keyword_weights: dict[str, float] = field(default_factory=dict)
+    # short preference notes distilled from feedback reasons; shown to the
+    # LLM judge so lessons carry into future rubric scoring
+    learned_notes: list[str] = field(default_factory=list)
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_json(self) -> str:

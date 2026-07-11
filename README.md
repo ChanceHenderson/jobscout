@@ -12,7 +12,7 @@ off by default, and budget-capped.
 - [x] Phase 3 — normalization (salary parsing, remote detection) + dedup
 - [x] Phase 4 — deterministic + embedding scoring
 - [x] Phase 5 — review dashboard with thumbs up/down
-- [ ] Phase 6 — Ollama rubric scoring + feedback learning
+- [x] Phase 6 — Ollama rubric scoring + feedback learning
 - [ ] Phase 7 — optional Claude escalation (flag-gated, budget-capped)
 
 ## Install
@@ -46,10 +46,20 @@ jobscout collect --source greenhouse,adzuna
 jobscout score                            # rank everything against your profile
 jobscout score --no-embed                 # skip the semantic component
 jobscout serve                            # review dashboard at localhost:8765
+jobscout judge                            # local-LLM second opinion on top matches
+jobscout learn                            # fold your thumbs/reasons into the profile
 jobscout listings --status new            # quick view, best score first
 ```
 The database is created as `./jobscout.db` (override with `--db path`).
 Profiles are versioned — every save keeps history.
+
+### Local LLM (judge + learn)
+`jobscout judge` and the LLM half of `jobscout learn` use Ollama at
+`http://127.0.0.1:11434` with `qwen3:14b` (override in `secrets.json`
+under `ollama`, or `OLLAMA_HOST` / `JOBSCOUT_OLLAMA_MODEL`). Thinking is
+disabled and context capped at 8k so the model stays fully in VRAM.
+`learn` degrades gracefully to deterministic keyword learning when
+Ollama is off.
 
 ### Adzuna credentials
 The Adzuna source uses their official free API — register at

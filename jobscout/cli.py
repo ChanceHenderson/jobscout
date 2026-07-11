@@ -6,8 +6,9 @@ Commands:
     jobscout collect [--source a,b] [--limit N]  fetch listings
     jobscout score [--rescore] [--no-embed]      score fit against profile
     jobscout serve [--port N] [--no-browser]     review dashboard (thumbs up/down)
+    jobscout judge [--top N] [--rejudge]         LLM second opinion on top matches
+    jobscout learn [--no-llm]                    absorb feedback into the profile
     jobscout listings [--status new] [--limit N] quick view of stored jobs
-Later phases add: learn.
 """
 from __future__ import annotations
 
@@ -168,6 +169,49 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_judge(args: argparse.Namespace) -> int:
+    from .judge import judge_listings
+    from .llm import OllamaClient, OllamaError
+    with Database(args.db) as db:
+        profile = db.load_profile()
+        if profile is None:
+            print("No profile yet — run: jobscout profile interview")
+            return 1
+        client = OllamaClient(model=args.model)
+        if not client.available():
+            print(f"Ollama isn't reachable at {client.host}. "
+                  "Start it (ollama serve) and retry.")
+            return 1
+        print(f"Judging with {client.model} — a few seconds per listing…")
+        try:
+            report = judge_listings(db, profile, client, top=args.top,
+                                    rejudge=args.rejudge)
+        except OllamaError as e:
+            print(f"Ollama error: {e}")
+            return 1
+        print(report.summary())
+        return 0
+
+
+def cmd_learn(args: argparse.Namespace) -> int:
+    from .learn import learn
+    from .llm import OllamaClient
+    with Database(args.db) as db:
+        profile = db.load_profile()
+        if profile is None:
+            print("No profile yet — run: jobscout profile interview")
+            return 1
+        client = None
+        if not args.no_llm:
+            client = OllamaClient()
+            if not client.available():
+                print("Ollama not reachable — learning without LLM notes.")
+                client = None
+        report = learn(db, profile, client)
+        print(report.summary())
+        return 0
+
+
 def cmd_listings(args: argparse.Namespace) -> int:
     with Database(args.db) as db:
         rows = db.all_listings(status=args.status)[: args.limit]
@@ -232,6 +276,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--no-browser", action="store_true",
                          help="don't auto-open the browser")
     p_serve.set_defaults(func=cmd_serve)
+
+    p_judge = sub.add_parser("judge",
+                             help="LLM second opinion on the top matches")
+    p_judge.add_argument("--top", type=int, default=25,
+                         help="how many of the best unreviewed listings to judge")
+    p_judge.add_argument("--rejudge", action="store_true",
+                         help="re-judge listings that already have an LLM verdict")
+    p_judge.add_argument("--model", default="",
+                         help="override the Ollama model")
+    p_judge.set_defaults(func=cmd_judge)
+
+    p_learn = sub.add_parser("learn",
+                             help="absorb review feedback into the profile")
+    p_learn.add_argument("--no-llm", action="store_true",
+                         help="deterministic keyword learning only")
+    p_learn.set_defaults(func=cmd_learn)
 
     p_list = sub.add_parser("listings", help="quick view of stored listings")
     p_list.add_argument("--status", default=None,
