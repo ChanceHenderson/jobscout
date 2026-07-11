@@ -28,7 +28,8 @@ class SearchQuery:
     terms: list[str] = field(default_factory=list)
     locations: list[str] = field(default_factory=list)
     remote_ok: bool = True
-    max_results: int = 100    # per source, aggregators only
+    max_results: int = 100        # per source, aggregators only
+    max_age_days: Optional[int] = None  # only postings this fresh
 
     @classmethod
     def from_profile(cls, profile: Profile, max_results: int = 100) -> "SearchQuery":
@@ -37,6 +38,7 @@ class SearchQuery:
             locations=profile.locations,
             remote_ok="remote" in profile.arrangements,
             max_results=max_results,
+            max_age_days=profile.max_age_days,
         )
 
 

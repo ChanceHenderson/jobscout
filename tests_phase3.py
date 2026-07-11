@@ -9,7 +9,8 @@ from jobscout.dedup import DedupIndex, ingest, is_duplicate, source_priority
 from jobscout.models import Listing, Profile
 from jobscout.normalize import (hard_filter_reason, is_contract,
                                 normalize_company, normalize_listing,
-                                parse_salary, refine_arrangement)
+                                parse_salary, posting_age_days,
+                                refine_arrangement)
 
 DESC = ("We are hiring a data engineer to build and operate our warehouse, "
         "batch and streaming pipelines, and analytics tooling. You will work "
@@ -116,6 +117,64 @@ def test_hard_filter_reason():
     flexible = Profile(arrangements=["remote", "hybrid"])
     assert hard_filter_reason(L(arrangement="hybrid"), flexible) == ""
     print("hard_filter_reason OK")
+
+
+def test_canonical_url_key():
+    from jobscout.normalize import canonical_url_key as key
+    # adzuna: session token and signature ignored, ad id is the identity
+    a = key("https://www.adzuna.com/land/ad/5790425659?se=TOKEN1&utm_medium=api&v=SIG1")
+    b = key("https://www.adzuna.com/land/ad/5790425659?se=TOKEN2&utm_medium=api&v=SIG2")
+    c = key("https://www.adzuna.com/land/ad/9999999999?se=TOKEN1&v=SIG1")
+    assert a == b == "www.adzuna.com/land/ad/5790425659"
+    assert c != a
+    # general: tracking params dropped, meaningful params kept and sorted
+    assert key("https://x.example/job?gh_jid=123&utm_source=feed") == \
+           key("https://x.example/job?utm_source=other&gh_jid=123")
+    assert key("https://x.example/job?gh_jid=123") != \
+           key("https://x.example/job?gh_jid=456")
+    assert key("HTTPS://X.example/job") == key("https://x.example/job")
+    assert key("") == ""
+    print("canonical_url_key OK")
+
+
+def test_alt_urls_key_dedupe():
+    """merge_duplicate must not stack session-token variants as mirrors."""
+    path = _tmp_db()
+    with Database(path) as db:
+        lid, _ = db.upsert_listing(L(url="https://boards.greenhouse.io/acme/1"))
+        for token in ("T1", "T2", "T3"):
+            db.merge_duplicate(lid, L(
+                url=f"https://www.adzuna.com/land/ad/42?se={token}&v=SIG{token}",
+                source="adzuna"))
+        got = db.get_listing(lid)
+        assert len(got.alt_urls) == 1, got.alt_urls
+    os.unlink(path)
+    print("alt_urls key dedupe OK")
+
+
+def test_posting_age():
+    from datetime import datetime, timezone
+    now = datetime(2026, 7, 11, 12, 0, tzinfo=timezone.utc)
+    assert abs(posting_age_days("2026-07-10T12:00:00Z", now) - 1.0) < 1e-9
+    assert abs(posting_age_days("2026-07-01", now) - 10.5) < 1e-9
+    assert abs(posting_age_days("2026-07-10T12:00:00+00:00", now) - 1.0) < 1e-9
+    # fractional-second forms some ATSes emit
+    assert posting_age_days("2026-07-10T12:00:00.123456789Z", now) is not None
+    assert posting_age_days("not a date") is None
+    assert posting_age_days("") is None
+
+    fresh_only = Profile(max_age_days=1)
+    old = L(posted_at="2026-04-01T00:00:00Z")
+    reason = hard_filter_reason(old, fresh_only)
+    assert reason.startswith("stale: posted") and "limit 1d" in reason
+    # recent or unknown posting dates pass
+    from datetime import timedelta
+    recent = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    assert hard_filter_reason(L(posted_at=recent), fresh_only) == ""
+    assert hard_filter_reason(L(posted_at=None), fresh_only) == ""
+    # no window set → age never filters
+    assert hard_filter_reason(old, Profile()) == ""
+    print("posting_age OK")
 
 
 def test_normalize_listing_fills_salary():
@@ -274,6 +333,24 @@ def test_collect_integration():
             rows = db.all_listings()
             assert len(rows) == 2
             assert not any("Staffing" in r.company for r in rows)
+
+            # second run: everything (stored, merged, AND filtered) skips
+            # via the seen-URL cache without touching normalize/dedup
+            report2 = collect_mod.run_collect(
+                db, Profile(search_terms=["data engineer"]),
+                sources=["fakeats", "fakeagg"])
+            by2 = {r.source: r for r in report2.results}
+            assert by2["fakeats"].seen == 1
+            assert by2["fakeagg"].seen == 3
+            assert by2["fakeagg"].inserted == 0
+            assert by2["fakeagg"].filtered == 0
+
+            # --refresh bypasses the cache and refreshes stored rows
+            report3 = collect_mod.run_collect(
+                db, Profile(search_terms=["data engineer"]),
+                sources=["fakeats"], refresh=True)
+            assert report3.results[0].seen == 0
+            assert report3.results[0].refreshed == 1
             acme = [r for r in rows if "acme" in r.company.lower()][0]
             assert acme.url == "https://boards.greenhouse.io/acme/1"
             assert acme.alt_urls == ["https://adzuna.example/1"]
@@ -289,6 +366,9 @@ test_parse_salary()
 test_refine_arrangement()
 test_is_contract()
 test_hard_filter_reason()
+test_canonical_url_key()
+test_alt_urls_key_dedupe()
+test_posting_age()
 test_normalize_listing_fills_salary()
 test_is_duplicate()
 test_source_priority()

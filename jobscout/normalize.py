@@ -7,6 +7,9 @@ blank, but a false positive would poison scoring and filtering later.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
+from typing import Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .models import Listing, Profile
 from .sources.base import detect_arrangement
@@ -117,6 +120,55 @@ def refine_arrangement(listing: Listing) -> str:
     return "unknown"
 
 
+# ---------- URL identity ----------
+
+_TRACKING_KEYS = {"gclid", "fbclid", "msclkid"}
+
+
+def canonical_url_key(url: str) -> str:
+    """Stable identity for a posting URL, used by the seen cache and
+    mirror dedup — NOT for display (stored/clickable URLs keep their
+    params, which some sites require).
+
+    Adzuna embeds a per-request session token (?se=...&v=...) in every
+    redirect URL, so the same ad looks brand new each collect run; its
+    stable identity is host + /land/ad/{id}. Everywhere else, tracking
+    params and fragments are dropped and the rest kept, sorted."""
+    if not url:
+        return ""
+    parts = urlsplit(url.strip())
+    host = parts.netloc.lower()
+    if host.endswith("adzuna.com") and parts.path.startswith("/land/ad/"):
+        return f"{host}{parts.path}"
+    params = sorted(
+        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_KEYS)
+    return urlunsplit((parts.scheme.lower(), host, parts.path,
+                       urlencode(params), ""))
+
+
+# ---------- posting age ----------
+
+def posting_age_days(posted_at: str,
+                     now: Optional[datetime] = None) -> Optional[float]:
+    """Age in days from an ISO-ish timestamp ('2026-07-01',
+    '2026-06-26T12:00:00Z', offset forms). None when unparseable."""
+    if not posted_at:
+        return None
+    raw = posted_at.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        try:  # some sources append precision fromisoformat (3.10) rejects
+            dt = datetime.fromisoformat(raw[:19])
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    return (now - dt).total_seconds() / 86400
+
+
 # ---------- hard filters ----------
 
 _CONTRACT_TAG = re.compile(
@@ -156,6 +208,11 @@ def hard_filter_reason(listing: Listing, profile: Profile) -> str:
         return f"{listing.arrangement}, not {'/'.join(profile.arrangements)}"
     if profile.exclude_contract and is_contract(listing):
         return "contract/temp role"
+    if profile.max_age_days:
+        age = posting_age_days(listing.posted_at or "")
+        if age is not None and age > profile.max_age_days:
+            return (f"stale: posted {int(age)}d ago "
+                    f"(limit {profile.max_age_days}d)")
     return ""
 
 

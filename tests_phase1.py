@@ -63,6 +63,38 @@ def test_db():
     os.unlink(path)
     print("db OK")
 
+def test_seen_urls():
+    fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
+    with Database(path) as db:
+        assert not db.is_seen("https://x.example/1")
+        db.mark_seen("https://x.example/1", "https://x.example/2", "")
+        assert db.is_seen("https://x.example/1")
+        assert db.is_seen("https://x.example/2")
+        db.mark_seen("https://x.example/1")  # idempotent
+        assert not db.is_seen("")
+    os.unlink(path)
+    print("seen urls OK")
+
+
+def test_seen_backfill():
+    """DBs from before the cache existed learn their stored URLs on open."""
+    import sqlite3
+    fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
+    with Database(path) as db:
+        l = Listing(company="A", title="T", description="d",
+                    url="https://x.example/main", source="s",
+                    alt_urls=["https://x.example/mirror"])
+        db.upsert_listing(l)
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE seen_urls")
+    conn.commit(); conn.close()
+    with Database(path) as db:
+        assert db.is_seen("https://x.example/main")
+        assert db.is_seen("https://x.example/mirror")
+    os.unlink(path)
+    print("seen backfill OK")
+
+
 def test_migration():
     """Opening a DB created before tags/pros/cons existed adds the columns."""
     import sqlite3
@@ -87,5 +119,7 @@ def test_migration():
 
 test_profile_roundtrip()
 test_db()
+test_seen_urls()
+test_seen_backfill()
 test_migration()
 print("ALL PHASE 1 TESTS PASSED")

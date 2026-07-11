@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from .db import Database
 from .dedup import DedupIndex, ingest, source_priority
 from .models import Profile
-from .normalize import hard_filter_reason, normalize_listing
+from .normalize import (canonical_url_key, hard_filter_reason,
+                        normalize_listing)
 from .sources import ADAPTERS, ATS_SOURCES
 from .sources.base import PoliteSession, SearchQuery
 
@@ -27,7 +28,8 @@ class SourceResult:
     inserted: int = 0
     refreshed: int = 0
     merged: int = 0
-    filtered: int = 0     # hard-filtered (wrong arrangement, contract, …)
+    filtered: int = 0     # hard-filtered (wrong arrangement, contract, stale)
+    seen: int = 0         # skipped via the seen-URL cache
     error: str = ""
 
 
@@ -44,19 +46,23 @@ class CollectReport:
                 lines.append(f"  {r.source:16s} fetched {r.fetched:4d}  "
                              f"new {r.inserted:4d}  merged {r.merged:4d}  "
                              f"refreshed {r.refreshed:4d}  "
-                             f"filtered {r.filtered:4d}")
+                             f"filtered {r.filtered:4d}  "
+                             f"seen {r.seen:4d}")
         total_new = sum(r.inserted for r in self.results)
         total_merged = sum(r.merged for r in self.results)
         total_filtered = sum(r.filtered for r in self.results)
+        total_seen = sum(r.seen for r in self.results)
         lines.append(f"Total: {total_new} new listings, "
                      f"{total_merged} duplicates merged, "
-                     f"{total_filtered} hard-filtered")
+                     f"{total_filtered} hard-filtered, "
+                     f"{total_seen} previously seen")
         return "\n".join(lines)
 
 
 def run_collect(db: Database, profile: Profile,
                 sources: list[str] | None = None,
-                max_results: int = 100) -> CollectReport:
+                max_results: int = 100,
+                refresh: bool = False) -> CollectReport:
     query = SearchQuery.from_profile(profile, max_results=max_results)
     http = PoliteSession()  # shared so pacing applies across adapters
     report = CollectReport()
@@ -86,11 +92,21 @@ def run_collect(db: Database, profile: Profile,
             for listing in listings:
                 if not listing.url:
                     continue
+                # the seen cache makes repeat collects cheap: one PK lookup
+                # on the canonical key (session tokens stripped) and
+                # everything already processed (stored, merged, or filtered)
+                # is skipped. --refresh bypasses to update data.
+                url_key = canonical_url_key(listing.url)
+                if not refresh and db.is_seen(url_key):
+                    result.seen += 1
+                    continue
                 normalize_listing(listing)
                 if hard_filter_reason(listing, profile):
+                    db.mark_seen(url_key)
                     result.filtered += 1
                     continue
                 outcome = ingest(db, index, listing)
+                db.mark_seen(url_key)
                 if outcome == "new":
                     result.inserted += 1
                 elif outcome == "merged":

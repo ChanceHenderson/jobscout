@@ -185,10 +185,18 @@ def test_adzuna():
     adapter = AdzunaAdapter(http)
     got = adapter.fetch(QUERY, ())
     assert len(got) == 1
+    # no age window on the query → no max_days_old param sent
+    assert "max_days_old" not in http.calls[0][1]
     l = got[0]
     assert l.salary_min == 140000 and l.company == "Acme"
     assert "<strong>" not in l.description
     assert l.tags == ["IT Jobs", "permanent", "full-time"]
+
+    # a profile age window flows through as Adzuna's max_days_old
+    http2 = FakeHttp(http.responses)
+    AdzunaAdapter(http2).fetch(
+        SearchQuery(terms=["data engineer"], max_age_days=1), ())
+    assert http2.calls[0][1]["max_days_old"] == 1
 
     # missing creds must raise (collect() records it as a source error);
     # point the secrets file somewhere empty so real local creds don't leak in
@@ -232,10 +240,10 @@ def test_collect_pipeline():
             by_name = {r.source: r for r in report.results}
             assert by_name["fake"].inserted == 1 and not by_name["fake"].error
             assert "site blocked us" in by_name["boom"].error
-            # second run refreshes instead of duplicating
+            # second run skips via the seen cache instead of duplicating
             report2 = collect_mod.run_collect(db, profile, sources=["fake"])
             assert report2.results[0].inserted == 0
-            assert report2.results[0].refreshed == 1
+            assert report2.results[0].seen == 1
             assert len(db.all_listings()) == 1
             # runs table recorded all three runs
             runs = db.conn.execute("SELECT * FROM runs").fetchall()

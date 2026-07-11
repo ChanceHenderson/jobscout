@@ -75,6 +75,11 @@ CREATE TABLE IF NOT EXISTS companies (
     UNIQUE(ats, slug)
 );
 
+CREATE TABLE IF NOT EXISTS seen_urls (
+    url TEXT PRIMARY KEY,
+    first_seen TEXT NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS embeddings (
     listing_id INTEGER NOT NULL REFERENCES listings(id),
     model TEXT NOT NULL,
@@ -118,6 +123,22 @@ class Database:
             if col not in cols:
                 self.conn.execute(
                     f"ALTER TABLE listings ADD COLUMN {col} {decl}")
+        # seen_urls backfill: DBs from before the cache existed know their
+        # stored listings (and mirror URLs) so collect won't re-process them
+        seen_empty = self.conn.execute(
+            "SELECT NOT EXISTS (SELECT 1 FROM seen_urls)").fetchone()[0]
+        if seen_empty:
+            from .normalize import canonical_url_key
+            urls = []
+            for row in self.conn.execute(
+                    "SELECT url, alt_urls, first_seen FROM listings"):
+                urls.append((canonical_url_key(row["url"]), row["first_seen"]))
+                urls += [(canonical_url_key(u), row["first_seen"])
+                         for u in json.loads(row["alt_urls"] or "[]")]
+            if urls:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO seen_urls (url, first_seen) "
+                    "VALUES (?, ?)", urls)
 
     def close(self) -> None:
         self.conn.close()
@@ -191,9 +212,14 @@ class Database:
             "arrangement, tags FROM listings WHERE id=?",
             (canonical_id,),
         ).fetchone()
-        alts = set(json.loads(row["alt_urls"]))
-        if dup.url != row["url"]:
-            alts.add(dup.url)
+        from .normalize import canonical_url_key
+        alts = json.loads(row["alt_urls"])
+        # one alt per canonical identity — Adzuna-style session-token URLs
+        # must not pile up a new "mirror" every refresh run
+        keys = {canonical_url_key(row["url"])} | \
+               {canonical_url_key(u) for u in alts}
+        if canonical_url_key(dup.url) not in keys:
+            alts.append(dup.url)
         updates = {"alt_urls": json.dumps(sorted(alts))}
         if dup.tags:
             merged_tags = list(dict.fromkeys(
@@ -287,6 +313,20 @@ class Database:
         self.conn.execute(
             "UPDATE listings SET status=? WHERE id=?", (status, listing_id)
         )
+        self.conn.commit()
+
+    # ---------- seen-URL cache ----------
+
+    def is_seen(self, url: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM seen_urls WHERE url=?", (url,)
+        ).fetchone() is not None
+
+    def mark_seen(self, *urls: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO seen_urls (url, first_seen) VALUES (?, ?)",
+            [(u, now) for u in urls if u])
         self.conn.commit()
 
     # ---------- embeddings cache ----------

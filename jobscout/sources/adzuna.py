@@ -46,6 +46,8 @@ class AdzunaAdapter(SourceAdapter):
                     "results_per_page": PAGE_SIZE,
                     "content-type": "application/json",
                 }
+                if query.max_age_days:
+                    params["max_days_old"] = query.max_age_days
                 if where and where.lower() not in ("us", "usa", "remote"):
                     params["where"] = where
                 data = self.http.get_json(

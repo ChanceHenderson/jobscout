@@ -18,7 +18,7 @@ from .base import SearchQuery, SourceAdapter, detect_arrangement
 # one adapter, several upstream boards
 SITES = ["indeed", "google", "zip_recruiter", "linkedin"]
 
-HOURS_OLD = 72          # only recent postings; collection runs are frequent
+DEFAULT_HOURS_OLD = 72  # when the profile doesn't set a window
 RESULTS_PER_SITE = 25   # per search term — keep volume polite
 
 
@@ -42,6 +42,8 @@ class JobSpyAdapter(SourceAdapter):
                 "python-jobspy not installed — pip install -e .[collect]") from e
 
         location = query.locations[0] if query.locations else "USA"
+        hours_old = (query.max_age_days * 24 if query.max_age_days
+                     else DEFAULT_HOURS_OLD)
         out: list[Listing] = []
         seen: set[str] = set()
         for term in query.terms or [""]:
@@ -52,7 +54,7 @@ class JobSpyAdapter(SourceAdapter):
                     google_search_term=f"{term} jobs in {location}",
                     location=location,
                     results_wanted=RESULTS_PER_SITE,
-                    hours_old=HOURS_OLD,
+                    hours_old=hours_old,
                     is_remote=query.remote_ok and not query.locations,
                     country_indeed="USA",
                     verbose=0,

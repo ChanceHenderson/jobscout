@@ -97,6 +97,9 @@ def run_interview(existing: Optional[Profile] = None) -> Profile:
         or p.locations
     p.exclude_contract = not _ask(
         "Include contract/temp roles? y/n", "n").lower().startswith("y")
+    age_raw = _ask("Only show jobs posted in the last N days (blank = no limit)")
+    if age_raw.isdigit() and int(age_raw) > 0:
+        p.max_age_days = int(age_raw)
     p.industries_preferred = _ask_list("Industries you'd prefer") or p.industries_preferred
     p.industries_excluded = _ask_list("Industries to exclude") or p.industries_excluded
     p.dealbreakers = _ask_list("Any dealbreakers (free text)") or p.dealbreakers

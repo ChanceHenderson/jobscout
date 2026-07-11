@@ -74,9 +74,19 @@ Listings that violate stated requirements never reach the list: if your
 profile is remote-only, anything the source marks onsite/hybrid is
 dropped at collection (and swept to Hidden on `score` if already
 stored); contract/temp/freelance roles are dropped unless the profile
-allows them. Listings whose arrangement is genuinely unknown are kept —
-absence of a "Remote" tag isn't evidence, and the LLM judge reads the
-full description.
+allows them; and with `max_age_days` set, postings older than the
+window are dropped (Adzuna and JobSpy are additionally told to filter
+server-side) and stored listings expire from the inbox as they age.
+Listings whose arrangement or posting date is genuinely unknown are
+kept — absence of evidence isn't a violation, and the LLM judge reads
+the full description.
+
+### Seen-URL cache
+Every URL that gets processed (stored, merged, or filtered) is recorded
+by canonical identity (session tokens and utm params stripped), so
+repeat `collect` runs skip prior work with one indexed lookup per
+listing. Use `jobscout collect --refresh` to force re-processing and
+refresh stored fields.
 
 ## Notes
 - JobSpy-based sources (Indeed, LinkedIn guest results) are best-effort:

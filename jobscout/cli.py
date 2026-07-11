@@ -135,7 +135,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
             print("No profile yet — run: jobscout profile interview")
             return 1
         sources = [s.strip() for s in args.source.split(",")] if args.source else None
-        report = run_collect(db, profile, sources, max_results=args.limit)
+        report = run_collect(db, profile, sources, max_results=args.limit,
+                             refresh=args.refresh)
         print(report.summary())
         return 0
 
@@ -260,6 +261,9 @@ def build_parser() -> argparse.ArgumentParser:
                            help="comma-separated subset, e.g. greenhouse,adzuna")
     p_collect.add_argument("--limit", type=int, default=100,
                            help="max results per aggregator search term")
+    p_collect.add_argument("--refresh", action="store_true",
+                           help="re-process previously seen URLs to refresh "
+                                "stored data")
     p_collect.set_defaults(func=cmd_collect)
 
     p_score = sub.add_parser("score", help="score stored listings against your profile")

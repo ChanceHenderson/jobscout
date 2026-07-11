@@ -45,6 +45,7 @@ class Profile:
     salary_currency: str = "USD"
     arrangements: list[str] = field(default_factory=lambda: ["remote", "hybrid", "onsite"])
     exclude_contract: bool = True             # drop contract/temp roles outright
+    max_age_days: Optional[int] = None        # drop postings older than this
     locations: list[str] = field(default_factory=list)   # acceptable metros / "US"
     search_terms: list[str] = field(default_factory=list)  # queries fed to sources
     industries_preferred: list[str] = field(default_factory=list)
