@@ -29,6 +29,9 @@ class LeverAdapter(SourceAdapter):
             )
             if not isinstance(data, list):
                 continue
+            from ..normalize import canonical_url_key
+            self.board_urls[co["slug"]] = {
+                canonical_url_key(j.get("hostedUrl", "")) for j in data}
             company_name = co.get("name") or co["slug"]
             for job in data:
                 title = job.get("text", "")

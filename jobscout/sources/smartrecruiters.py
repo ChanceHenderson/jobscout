@@ -35,10 +35,12 @@ class SmartRecruitersAdapter(SourceAdapter):
     def fetch(self, query: SearchQuery,
               companies: Iterable[dict] = ()) -> list[Listing]:
         out: list[Listing] = []
+        from ..normalize import canonical_url_key
         for co in companies:
             slug = co["slug"]
             company_name = co.get("name") or slug
             offset = 0
+            board_keys: set[str] | None = None
             while True:
                 data = self.http.get_json(
                     LIST_URL.format(slug=slug),
@@ -46,6 +48,14 @@ class SmartRecruitersAdapter(SourceAdapter):
                 )
                 if not data or not data.get("content"):
                     break
+                if board_keys is None:
+                    board_keys = set()
+                    self.board_urls[slug] = board_keys
+                board_keys.update(
+                    canonical_url_key(
+                        f"https://jobs.smartrecruiters.com/{slug}/"
+                        f"{post.get('id', '')}")
+                    for post in data["content"])
                 for post in data["content"]:
                     title = post.get("name", "")
                     if not title_matches(title, query.terms):

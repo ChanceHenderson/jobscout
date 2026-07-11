@@ -8,13 +8,19 @@ from .ashby import AshbyAdapter
 from .greenhouse import GreenhouseAdapter
 from .jobspy_source import JobSpyAdapter
 from .lever import LeverAdapter
+from .remoteok import RemoteOKAdapter
+from .remotive import RemotiveAdapter
 from .smartrecruiters import SmartRecruitersAdapter
+from .weworkremotely import WeWorkRemotelyAdapter
 
 ADAPTERS = {
     "greenhouse": GreenhouseAdapter,
     "lever": LeverAdapter,
     "ashby": AshbyAdapter,
     "smartrecruiters": SmartRecruitersAdapter,
+    "remoteok": RemoteOKAdapter,
+    "weworkremotely": WeWorkRemotelyAdapter,
+    "remotive": RemotiveAdapter,
     "adzuna": AdzunaAdapter,
     "jobspy": JobSpyAdapter,
 }

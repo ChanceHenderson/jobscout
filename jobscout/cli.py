@@ -8,7 +8,8 @@ Commands:
     jobscout serve [--port N] [--no-browser]     review dashboard (thumbs up/down)
     jobscout judge [--top N] [--rejudge]         LLM second opinion on top matches
     jobscout learn [--no-llm]                    absorb feedback into the profile
-    jobscout applications import|list|add|event  track applications
+    jobscout applications import|backfill|list|add|event  track applications
+    jobscout purge [--strict]                    cull the inbox by current rules
     jobscout listings [--status new] [--limit N] quick view of stored jobs
 """
 from __future__ import annotations
@@ -116,6 +117,16 @@ def cmd_companies(args: argparse.Namespace) -> int:
                 print(f"{r['ats']:16s} {r['slug']}{label}{flag}")
             return 0
 
+        if args.action == "discover":
+            from .discovery import discover_from_stored
+            found = discover_from_stored(db)
+            if found:
+                for ats, slug in found:
+                    print(f"discovered {ats}:{slug}")
+            print(f"{len(found)} new boards registered from stored listing "
+                  "URLs (crawled on the next collect).")
+            return 0
+
         if args.action in ("disable", "enable"):
             if not args.slug:
                 print(f"Usage: jobscout companies {args.action} <ats> <slug>")
@@ -139,6 +150,44 @@ def cmd_collect(args: argparse.Namespace) -> int:
         report = run_collect(db, profile, sources, max_results=args.limit,
                              refresh=args.refresh)
         print(report.summary())
+        return 0
+
+
+def cmd_purge(args: argparse.Namespace) -> int:
+    """Re-apply current requirements to everything sitting in the inbox —
+    catches listings collected before a filter existed. Re-normalizes each
+    from its stored text/tags first, so arrangement/contract evidence
+    collected as plain description text now counts."""
+    from .normalize import hard_filter_reason, normalize_listing
+    with Database(args.db) as db:
+        profile = db.load_profile()
+        if profile is None:
+            print("No profile yet — run: jobscout profile interview")
+            return 1
+        counts: dict[str, int] = {}
+        kept = 0
+        for l in db.all_listings():
+            if l.status not in ("new", "presented"):
+                continue
+            normalize_listing(l)
+            db.upsert_listing(l)  # persist re-derived arrangement/salary
+            reason = hard_filter_reason(l, profile)
+            if not reason and args.strict \
+                    and profile.arrangements == ["remote"] \
+                    and l.arrangement != "remote":
+                reason = "strict: not confirmed remote"
+            if reason:
+                db.mark_filtered(l.listing_id, reason)
+                key = reason.split(":")[0].split(",")[0]
+                counts[key] = counts.get(key, 0) + 1
+            else:
+                kept += 1
+        total = sum(counts.values())
+        print(f"Purged {total} listings from the inbox; {kept} kept.")
+        for key, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+            print(f"  {n:4d}  {key}")
+        if total:
+            print("Purged listings are in the Hidden tab with their reason.")
         return 0
 
 
@@ -180,6 +229,14 @@ def cmd_applications(args: argparse.Namespace) -> int:
                 print("Usage: jobscout applications import <file.csv|.xlsx>")
                 return 1
             report = import_applications(db, path)
+            print(report.summary())
+            return 0
+
+        if args.action == "backfill":
+            from .applications import backfill_descriptions
+            print("Fetching posting text for tracked applications "
+                  "(polite pacing, may take a few minutes)…")
+            report = backfill_descriptions(db)
             print(report.summary())
             return 0
 
@@ -314,7 +371,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_comp = sub.add_parser("companies", help="ATS boards to crawl")
     p_comp.add_argument("action",
-                        choices=["add", "import", "list", "disable", "enable"])
+                        choices=["add", "import", "list", "discover",
+                                 "disable", "enable"])
     p_comp.add_argument("ats", nargs="?", default="",
                         help="greenhouse | lever | ashby | smartrecruiters")
     p_comp.add_argument("slug", nargs="?", default="",
@@ -331,6 +389,13 @@ def build_parser() -> argparse.ArgumentParser:
                            help="re-process previously seen URLs to refresh "
                                 "stored data")
     p_collect.set_defaults(func=cmd_collect)
+
+    p_purge = sub.add_parser(
+        "purge", help="re-apply current requirements to the inbox")
+    p_purge.add_argument("--strict", action="store_true",
+                         help="remote-only profiles: also purge listings "
+                              "not explicitly confirmed remote")
+    p_purge.set_defaults(func=cmd_purge)
 
     p_score = sub.add_parser("score", help="score stored listings against your profile")
     p_score.add_argument("--rescore", action="store_true",
@@ -349,7 +414,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_apps = sub.add_parser("applications",
                             help="track jobs you've applied to")
-    p_apps.add_argument("action", choices=["import", "list", "add", "event"])
+    p_apps.add_argument("action",
+                        choices=["import", "backfill", "list", "add", "event"])
     p_apps.add_argument("target", nargs="?", default="",
                         help="file path (import) or listing id (add/event)")
     p_apps.add_argument("--status", default="",

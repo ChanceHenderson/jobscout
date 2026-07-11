@@ -29,6 +29,10 @@ class AshbyAdapter(SourceAdapter):
             )
             if not data or "jobs" not in data:
                 continue
+            from ..normalize import canonical_url_key
+            self.board_urls[co["slug"]] = {
+                canonical_url_key(j.get("jobUrl", "") or j.get("applyUrl", ""))
+                for j in data["jobs"] if j.get("isListed") is not False}
             company_name = co.get("name") or co["slug"]
             for job in data["jobs"]:
                 if job.get("isListed") is False:

@@ -14,9 +14,10 @@ from dataclasses import dataclass, field
 
 from .db import Database
 from .dedup import DedupIndex, ingest, source_priority
+from .discovery import Discoverer
 from .models import Profile
 from .normalize import (canonical_url_key, hard_filter_reason,
-                        normalize_listing)
+                        normalize_company, normalize_listing)
 from .sources import ADAPTERS, ATS_SOURCES
 from .sources.base import PoliteSession, SearchQuery
 
@@ -30,6 +31,8 @@ class SourceResult:
     merged: int = 0
     filtered: int = 0     # hard-filtered (wrong arrangement, contract, stale)
     seen: int = 0         # skipped via the seen-URL cache
+    discovered: int = 0   # ATS boards revealed by this source's URLs
+    closed: int = 0       # stored postings gone from the company board
     error: str = ""
 
 
@@ -56,6 +59,14 @@ class CollectReport:
                      f"{total_merged} duplicates merged, "
                      f"{total_filtered} hard-filtered, "
                      f"{total_seen} previously seen")
+        total_disc = sum(r.discovered for r in self.results)
+        total_closed = sum(r.closed for r in self.results)
+        if total_disc:
+            lines.append(f"Discovered {total_disc} new ATS boards "
+                         "(crawled from the next collect on)")
+        if total_closed:
+            lines.append(f"{total_closed} stored postings no longer on "
+                         "their company board -> hidden as closed")
         return "\n".join(lines)
 
 
@@ -67,6 +78,7 @@ def run_collect(db: Database, profile: Profile,
     http = PoliteSession()  # shared so pacing applies across adapters
     report = CollectReport()
     index = DedupIndex(db.all_listings())
+    discoverer = Discoverer(db)
 
     # ATS sources first so the canonical posting is usually already stored
     # when its aggregator mirrors arrive
@@ -86,12 +98,17 @@ def run_collect(db: Database, profile: Profile,
             continue
 
         run_id = db.start_run(name)
+        adapter = ADAPTERS[name](http)
         try:
-            listings = ADAPTERS[name](http).fetch(query, companies)
+            listings = adapter.fetch(query, companies)
             result.fetched = len(listings)
             for listing in listings:
                 if not listing.url:
                     continue
+                # every URL is a chance to learn a new ATS board — even
+                # ones we end up filtering or already have
+                result.discovered += discoverer.offer(
+                    [listing.url, *listing.alt_urls], listing.company)
                 # the seen cache makes repeat collects cheap: one PK lookup
                 # on the canonical key (session tokens stripped) and
                 # everything already processed (stored, merged, or filtered)
@@ -113,9 +130,38 @@ def run_collect(db: Database, profile: Profile,
                     result.merged += 1
                 else:
                     result.refreshed += 1
+            if name in ATS_SOURCES:
+                result.closed = _sweep_closed(db, adapter, name, companies)
         except Exception as e:  # noqa: BLE001 — one source must not kill the run
             result.error = f"{type(e).__name__}: {e}"
             traceback.print_exc()
         db.finish_run(run_id, result.fetched, result.inserted,
                       result.merged, result.error)
     return report
+
+
+def _sweep_closed(db: Database, adapter, source: str,
+                  companies: list[dict]) -> int:
+    """A stored inbox posting whose company board was just fetched in full
+    and no longer lists it has been filled or pulled — hide it. Boards
+    whose fetch failed prove nothing and are skipped, and listings the
+    user already acted on are left alone."""
+    stored = [l for l in db.all_listings()
+              if l.source == source and l.status in ("new", "presented")]
+    if not stored:
+        return 0
+    by_company: dict[str, set[str]] = {}
+    for co in companies:
+        keys = adapter.board_urls.get(co["slug"])
+        if keys is not None:
+            by_company[normalize_company(co.get("name") or co["slug"])] = keys
+    closed = 0
+    for l in stored:
+        board = by_company.get(normalize_company(l.company))
+        if board is None:
+            continue
+        if canonical_url_key(l.url) not in board:
+            db.mark_filtered(l.listing_id, "closed: no longer on the "
+                                           "company board")
+            closed += 1
+    return closed

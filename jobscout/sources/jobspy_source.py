@@ -88,6 +88,12 @@ class JobSpyAdapter(SourceAdapter):
                     tags.append("Remote")
                 if row.get("company_industry"):
                     tags.append(str(row["company_industry"]))
+                # the direct employer link (often an ATS URL) rides along as
+                # a mirror: dedup prefers it and discovery harvests the slug
+                alt_urls = []
+                direct = row.get("job_url_direct")
+                if direct and isinstance(direct, str) and direct != url:
+                    alt_urls.append(direct)
                 out.append(Listing(
                     company=row.get("company") or "",
                     title=title,
@@ -102,6 +108,7 @@ class JobSpyAdapter(SourceAdapter):
                     salary_raw=salary_raw,
                     posted_at=str(row["date_posted"]) if row.get("date_posted") else None,
                     tags=tags,
+                    alt_urls=alt_urls,
                 ))
         return out
 

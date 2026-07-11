@@ -25,14 +25,18 @@ from .models import Listing, Profile
 from .normalize import hard_filter_reason
 
 WEIGHTS = {
-    "title": 0.25,
-    "semantic": 0.25,
-    "skills": 0.20,
+    "title": 0.20,
+    "semantic": 0.20,
+    "history": 0.15,   # similarity to jobs the user applied to / liked
+    "skills": 0.15,
     "salary": 0.10,
     "arrangement": 0.10,
     "location": 0.05,
     "keywords": 0.05,
 }
+# positives need real text and enough examples to form a stable centroid
+HISTORY_MIN_EXAMPLES = 3
+HISTORY_MIN_DESC = 100
 DEALBREAKER_CAP = 0.15
 EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
@@ -191,6 +195,15 @@ class Embedder:
         sim = float(profile_vec @ self.listing_vector(listing))
         return max(0.0, min(1.0, (sim + 1) / 2))  # cosine → [0, 1]
 
+    def centroid(self, listings: list[Listing]):
+        """Normalized mean vector of the given listings, or None."""
+        if not listings:
+            return None
+        vecs = [self.listing_vector(l) for l in listings]
+        mean = self._np.mean(vecs, axis=0)
+        norm = self._np.linalg.norm(mean)
+        return mean / norm if norm > 0 else None
+
 
 # ---------- pipeline ----------
 
@@ -219,8 +232,19 @@ def score_listings(db: Database, profile: Profile,
                    rescore: bool = False,
                    embedder: Optional[Embedder] = None) -> ScoreReport:
     report = ScoreReport(semantic=embedder is not None)
+    all_rows = db.all_listings()
+
+    # "history" component: centroid of hand-picked positives with real text
+    history_vec = None
+    if embedder is not None:
+        positives = [l for l in all_rows
+                     if l.status in ("applied", "interested")
+                     and len(l.description) >= HISTORY_MIN_DESC]
+        if len(positives) >= HISTORY_MIN_EXAMPLES:
+            history_vec = embedder.centroid(positives)
+
     listings = []
-    for l in db.all_listings():
+    for l in all_rows:
         if l.status in ("rejected", "hidden"):
             continue
         # requirements sweep: catches rows stored before a filter existed
@@ -243,6 +267,8 @@ def score_listings(db: Database, profile: Profile,
         components = deterministic_components(l, profile)
         if embedder is not None:
             components["semantic"] = embedder.similarity(profile_vec, l)
+            if history_vec is not None:
+                components["history"] = embedder.similarity(history_vec, l)
         score = combine(components)
         rationale = ""
         hit = dealbreaker_hit(l, profile)

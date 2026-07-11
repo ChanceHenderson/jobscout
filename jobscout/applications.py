@@ -26,7 +26,8 @@ from typing import Optional
 from .db import Database
 from .dedup import DedupIndex
 from .models import Listing
-from .normalize import canonical_url_key
+from .normalize import canonical_url_key, normalize_listing
+from .sources.base import PoliteSession, strip_html
 
 _DATE_FORMATS = ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%d/%m/%Y",
                  "%b %d, %Y", "%b %d %Y", "%d %b %Y", "%B %d, %Y",
@@ -94,15 +95,15 @@ def _find_col(headers: list[str], *needles: str) -> str:
     return ""
 
 
-def _event_kind(header: str) -> str:
-    hl = header.lower()
-    if "reject" in hl:
+def _event_kind(text: str) -> str:
+    tl = text.lower()
+    if "reject" in tl or "declin" in tl or "not moving" in tl:
         return "rejection"
-    if "interview" in hl:
+    if "interview" in tl:
         return "interview"
-    if "offer" in hl:
+    if "offer" in tl:
         return "offer"
-    if "screen" in hl:
+    if "screen" in tl or "phone" in tl:
         return "screen"
     return "response"
 
@@ -128,6 +129,129 @@ class ImportReport:
 
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "x"
+
+
+# ---------- description backfill ----------
+
+_GH_JOB = re.compile(
+    r"(?:boards|job-boards)\.greenhouse\.io/([\w-]+)/jobs/(\d+)", re.I)
+_LEVER_JOB = re.compile(
+    r"jobs\.(?:eu\.)?lever\.co/([\w-]+)/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})",
+    re.I)
+_SR_JOB = re.compile(r"jobs\.smartrecruiters\.com/([\w-]+)/(\d+)", re.I)
+_ASHBY_JOB = re.compile(r"jobs\.ashbyhq\.com/([\w.%-]+)/([0-9a-f-]{36})", re.I)
+
+_MIN_DESC = 100  # descriptions shorter than this are worth backfilling
+
+
+@dataclass
+class BackfillReport:
+    updated: int = 0
+    gone: int = 0          # posting no longer exists at the source
+    unsupported: int = 0   # URL isn't a recognizable single-ATS-job link
+    skipped: int = 0       # already has a real description
+
+    def summary(self) -> str:
+        return (f"Backfilled {self.updated} descriptions; {self.gone} "
+                f"postings gone from their source; {self.unsupported} "
+                f"URLs not fetchable; {self.skipped} already had text.\n"
+                "Re-run `jobscout score --rescore` so embeddings and the "
+                "history centroid use the new text.")
+
+
+def _fetch_details(http: PoliteSession, url: str,
+                   ashby_boards: dict) -> Optional[dict] | str:
+    """→ {description, location?, salary_raw?} | 'gone' | 'unsupported'."""
+    m = _GH_JOB.search(url)
+    if m:
+        data = http.get_json(
+            f"https://boards-api.greenhouse.io/v1/boards/{m.group(1).lower()}"
+            f"/jobs/{m.group(2)}")
+        if not data or not data.get("content"):
+            return "gone"
+        return {"description": strip_html(data["content"]),
+                "location": (data.get("location") or {}).get("name", "")}
+    m = _LEVER_JOB.search(url)
+    if m:
+        data = http.get_json(
+            f"https://api.lever.co/v0/postings/{m.group(1).lower()}"
+            f"/{m.group(2).lower()}")
+        if not data or not isinstance(data, dict):
+            return "gone"
+        return {"description": data.get("descriptionPlain", "") or "",
+                "location": (data.get("categories") or {}).get("location", "")}
+    m = _SR_JOB.search(url)
+    if m:
+        data = http.get_json(
+            f"https://api.smartrecruiters.com/v1/companies/"
+            f"{m.group(1)}/postings/{m.group(2)}")
+        if not data:
+            return "gone"
+        sections = (data.get("jobAd") or {}).get("sections") or {}
+        text = "\n\n".join(
+            strip_html((sections.get(k) or {}).get("text", ""))
+            for k in ("companyDescription", "jobDescription",
+                      "qualifications", "additionalInformation"))
+        return {"description": text.strip()}
+    m = _ASHBY_JOB.search(url)
+    if m:
+        slug = m.group(1).lower()
+        if slug not in ashby_boards:  # one board fetch per company per run
+            ashby_boards[slug] = http.get_json(
+                f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+        board = ashby_boards[slug]
+        if not board or "jobs" not in board:
+            return "gone"
+        want = canonical_url_key(url)
+        for job in board["jobs"]:
+            if canonical_url_key(job.get("jobUrl", "")) == want \
+                    or m.group(2) in (job.get("jobUrl") or ""):
+                return {"description": job.get("descriptionPlain")
+                        or strip_html(job.get("descriptionHtml", "")),
+                        "location": job.get("location", "") or ""}
+        return "gone"
+    return "unsupported"
+
+
+def backfill_descriptions(db: Database,
+                          http: Optional[PoliteSession] = None
+                          ) -> BackfillReport:
+    """Fetch real posting text for tracked applications whose listings
+    lack a description (spreadsheet imports carry title/company only).
+    Stale embeddings are dropped so the next score run re-embeds."""
+    http = http or PoliteSession()
+    report = BackfillReport()
+    ashby_boards: dict = {}
+    app_listing_ids = {a["listing_id"] for a in db.applications()}
+
+    for lid in sorted(app_listing_ids):
+        listing = db.get_listing(lid)
+        if listing is None:
+            continue
+        if len(listing.description) >= _MIN_DESC:
+            report.skipped += 1
+            continue
+        result = None
+        for url in [listing.url, *listing.alt_urls]:
+            got = _fetch_details(http, url, ashby_boards)
+            if isinstance(got, dict):
+                result = got
+                break
+            if got == "gone":
+                result = "gone"
+        if isinstance(result, dict) and result.get("description"):
+            listing.description = result["description"]
+            if result.get("location") and not listing.location:
+                listing.location = result["location"]
+            normalize_listing(listing)   # salary/arrangement from new text
+            db.upsert_listing(listing)   # URL matches → refresh in place
+            db.delete_embeddings(lid)
+            report.updated += 1
+        elif result == "gone":
+            report.gone += 1
+        else:
+            report.unsupported += 1
+    return report
 
 
 def import_applications(db: Database, path: Path) -> ImportReport:
@@ -199,13 +323,30 @@ def import_applications(db: Database, path: Path) -> ImportReport:
             report.events += 1
 
         best = "applied"
+        headers_lower = {h.lower(): h for h in headers}
         for col in event_cols:
+            # "Update 1 date" is consumed as its base column's date, not
+            # its own event
+            if col.lower().endswith(" date") \
+                    and col.lower()[:-5].strip() in headers_lower:
+                continue
             val = (row.get(col) or "").strip()
             if not val or val.lower() in ("n/a", "na", "none", "-", "no"):
                 continue
-            kind = _event_kind(col)
-            date = parse_date(val)
-            note = "" if date else val   # non-date cells become the note
+            # paired layout: "Update 1" holds the event text, "Update 1
+            # date" its date. kind comes from the text when it says
+            # something ("Rejected"), else from the header ("Interview").
+            paired_date = ""
+            date_col = headers_lower.get(f"{col.lower()} date")
+            if date_col:
+                paired_date = parse_date(row.get(date_col, ""))
+            own_date = parse_date(val)
+            if own_date and not paired_date:
+                kind, date, note = _event_kind(col), own_date, ""
+            else:
+                kind = _event_kind(val) if _event_kind(val) != "response" \
+                    else _event_kind(col)
+                date, note = paired_date, val
             db.add_application_event(app_id, kind, date, note)
             report.events += 1
             if _STATUS_RANK.get(kind, 0) > _STATUS_RANK.get(best, 0):

@@ -39,6 +39,7 @@ jobscout profile edit        # edit raw JSON in $EDITOR
 # register ATS boards to crawl (slug = the company's board id in the URL)
 jobscout companies add greenhouse stripe
 jobscout companies import companies.csv   # lines of: ats,slug[,name]
+jobscout companies discover               # harvest boards from stored URLs
 jobscout companies list
 
 jobscout collect                          # run every source
@@ -48,6 +49,7 @@ jobscout score --no-embed                 # skip the semantic component
 jobscout serve                            # review dashboard at localhost:8765
 jobscout judge                            # local-LLM second opinion on top matches
 jobscout learn                            # fold your thumbs/reasons into the profile
+jobscout purge [--strict]                 # cull inbox by current rules
 jobscout listings --status new            # quick view, best score first
 
 # application tracking (also feeds the learner with hand-picked positives)
@@ -100,7 +102,19 @@ listing. Use `jobscout collect --refresh` to force re-processing and
 refresh stored fields.
 
 ## Notes
-- JobSpy-based sources (Indeed, LinkedIn guest results) are best-effort:
-  they run at polite request rates and may be rate-limited or blocked by the
-  sites. The ATS crawlers and Adzuna API are the reliable backbone.
+- Sources: ATS crawlers (Greenhouse, Lever, Ashby, SmartRecruiters),
+  remote boards (RemoteOK, WeWorkRemotely, Remotive), Adzuna API, and
+  JobSpy (Indeed, Google Jobs, ZipRecruiter, LinkedIn guest). JobSpy
+  sources are best-effort: polite rates, may be rate-limited or blocked.
+- The ATS registry grows itself: any collected URL that reveals a
+  greenhouse/lever/ashby/smartrecruiters board auto-registers that
+  company; `jobscout companies discover` sweeps stored listings the
+  same way.
+- ATS re-crawls notice postings that vanished from a company board and
+  hide them as closed, so the inbox doesn't accumulate dead jobs.
+- Scoring includes a "history" component once at least 3 applied/
+  interested listings have real descriptions: similarity to the
+  embedding centroid of jobs you demonstrably wanted.
+  `jobscout applications backfill` fetches real posting text for
+  spreadsheet-imported applications with ATS links.
 - No credentials are ever used for scraping; nothing logs into any site.

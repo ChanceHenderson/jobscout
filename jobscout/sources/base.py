@@ -59,8 +59,8 @@ class PoliteSession:
             time.sleep(MIN_REQUEST_INTERVAL - elapsed)
         self._last_request[host] = time.monotonic()
 
-    def get_json(self, url: str, params: Optional[dict] = None,
-                 timeout: float = 30.0) -> Optional[dict | list]:
+    def _get(self, url: str, params: Optional[dict],
+             timeout: float) -> Optional[requests.Response]:
         for attempt in range(MAX_RETRIES):
             self._pace(url)
             try:
@@ -69,10 +69,7 @@ class PoliteSession:
                 time.sleep(BACKOFF_BASE * (2 ** attempt))
                 continue
             if resp.status_code == 200:
-                try:
-                    return resp.json()
-                except ValueError:
-                    return None
+                return resp
             if resp.status_code == 404:
                 return None  # unknown board/company slug — not retryable
             if resp.status_code in (429, 500, 502, 503, 504):
@@ -81,6 +78,22 @@ class PoliteSession:
             return None  # other 4xx — give up quietly
         return None
 
+    def get_json(self, url: str, params: Optional[dict] = None,
+                 timeout: float = 30.0) -> Optional[dict | list]:
+        resp = self._get(url, params, timeout)
+        if resp is None:
+            return None
+        try:
+            return resp.json()
+        except ValueError:
+            return None
+
+    def get_text(self, url: str, params: Optional[dict] = None,
+                 timeout: float = 30.0) -> Optional[str]:
+        """For non-JSON endpoints (RSS feeds)."""
+        resp = self._get(url, params, timeout)
+        return resp.text if resp is not None else None
+
 
 class SourceAdapter(ABC):
     """One job source. `companies` is only consulted by ATS adapters."""
@@ -88,6 +101,11 @@ class SourceAdapter(ABC):
 
     def __init__(self, http: Optional[PoliteSession] = None):
         self.http = http or PoliteSession()
+        # ATS adapters record every job URL key present on each fetched
+        # board (pre-filtering): slug -> set of canonical URL keys. A slug
+        # missing from this dict means the fetch failed — no conclusions.
+        # collect uses it to notice stored postings that have vanished.
+        self.board_urls: dict[str, set[str]] = {}
 
     @abstractmethod
     def fetch(self, query: SearchQuery,

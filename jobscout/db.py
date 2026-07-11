@@ -412,6 +412,12 @@ class Database:
         ).fetchone()
         return row["vector"] if row else None
 
+    def delete_embeddings(self, listing_id: int) -> None:
+        """Drop cached vectors after a listing's text changes."""
+        self.conn.execute(
+            "DELETE FROM embeddings WHERE listing_id=?", (listing_id,))
+        self.conn.commit()
+
     def save_embedding(self, listing_id: int, model: str,
                        vector: bytes) -> None:
         self.conn.execute(

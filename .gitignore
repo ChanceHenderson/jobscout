@@ -1,6 +1,9 @@
 # credentials — never commit
 secrets.json
 
+# personal application data
+job_search.csv
+
 # machine-local tool settings
 .claude/settings.local.json
 

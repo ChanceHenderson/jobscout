@@ -28,6 +28,10 @@ class GreenhouseAdapter(SourceAdapter):
             )
             if not data or "jobs" not in data:
                 continue
+            from ..normalize import canonical_url_key
+            self.board_urls[co["slug"]] = {
+                canonical_url_key(j.get("absolute_url", ""))
+                for j in data["jobs"]}
             company_name = co.get("name") or co["slug"]
             for job in data["jobs"]:
                 title = job.get("title", "")

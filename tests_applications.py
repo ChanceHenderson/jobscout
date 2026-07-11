@@ -146,6 +146,41 @@ def test_fuzzy_match_no_url():
     print("fuzzy match OK")
 
 
+def test_import_paired_update_columns():
+    """The user's real sheet shape: 'Update N' text + 'Update N date'."""
+    db_path = _tmp(".db"); os.unlink(db_path)
+    csv_path = _tmp(".csv")
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows([
+            ["Company", "Job title", "Job link", "Current status",
+             "Application date", "Update 1", "Update 1 date",
+             "Update 2", "Update 2 date"],
+            ["Acme", "Data Engineer", "https://boards.greenhouse.io/acme/jobs/1",
+             "Rejected", "6/19/26", "Recruiter screen", "6/25/26",
+             "Rejected", "7/1/26"],
+            ["Initech", "Platform Engineer", "", "Applied", "6/20/26",
+             "", "", "", ""],
+        ])
+    with Database(db_path) as db:
+        report = import_applications(db, Path(csv_path))
+        assert report.created == 2
+        apps = {a["company"]: a for a in db.applications()}
+        # explicit status column wins
+        assert apps["Acme"]["status"] == "rejected"
+        assert apps["Initech"]["status"] == "applied"
+        assert apps["Acme"]["applied_at"] == "2026-06-19"
+        events = db.application_events(apps["Acme"]["id"])
+        by_kind = {e["event"]: e for e in events}
+        # paired columns: kind from the text cell, date from its partner
+        assert by_kind["screen"]["event_date"] == "2026-06-25"
+        assert by_kind["screen"]["note"] == "Recruiter screen"
+        assert by_kind["rejection"]["event_date"] == "2026-07-01"
+        assert by_kind["applied"]["event_date"] == "2026-06-19"
+        assert len(events) == 3   # the "* date" columns made no extra events
+    os.unlink(db_path); os.unlink(csv_path)
+    print("paired update columns OK")
+
+
 def test_cli_add_and_event():
     from jobscout.cli import main
     db_path = _tmp(".db"); os.unlink(db_path)
@@ -170,5 +205,6 @@ test_parse_date()
 test_import_csv()
 test_import_xlsx()
 test_fuzzy_match_no_url()
+test_import_paired_update_columns()
 test_cli_add_and_event()
 print("ALL APPLICATIONS TESTS PASSED")
