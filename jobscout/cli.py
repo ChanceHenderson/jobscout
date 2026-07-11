@@ -4,8 +4,9 @@ Commands:
     jobscout profile interview|show|edit     manage your profile
     jobscout companies add|import|list|disable   ATS crawl registry
     jobscout collect [--source a,b] [--limit N]  fetch listings
+    jobscout score [--rescore] [--no-embed]      score fit against profile
     jobscout listings [--status new] [--limit N] quick view of stored jobs
-Later phases add: score, serve, learn.
+Later phases add: serve, learn.
 """
 from __future__ import annotations
 
@@ -137,6 +138,28 @@ def cmd_collect(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_score(args: argparse.Namespace) -> int:
+    from .scoring import Embedder, score_listings
+    with Database(args.db) as db:
+        profile = db.load_profile()
+        if profile is None:
+            print("No profile yet — run: jobscout profile interview")
+            return 1
+        embedder = None
+        if not args.no_embed:
+            try:
+                print("Loading embedding model…")
+                embedder = Embedder(db)
+            except ImportError:
+                print("sentence-transformers not installed; deterministic "
+                      "scoring only. For semantic matching: "
+                      "pip install -e .[score]")
+        report = score_listings(db, profile, rescore=args.rescore,
+                                embedder=embedder)
+        print(report.summary(args.top))
+        return 0
+
+
 def cmd_listings(args: argparse.Namespace) -> int:
     with Database(args.db) as db:
         rows = db.all_listings(status=args.status)[: args.limit]
@@ -186,6 +209,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_collect.add_argument("--limit", type=int, default=100,
                            help="max results per aggregator search term")
     p_collect.set_defaults(func=cmd_collect)
+
+    p_score = sub.add_parser("score", help="score stored listings against your profile")
+    p_score.add_argument("--rescore", action="store_true",
+                         help="re-score everything, not just unscored listings")
+    p_score.add_argument("--no-embed", action="store_true",
+                         help="skip the semantic component even if installed")
+    p_score.add_argument("--top", type=int, default=10,
+                         help="how many top matches to print")
+    p_score.set_defaults(func=cmd_score)
 
     p_list = sub.add_parser("listings", help="quick view of stored listings")
     p_list.add_argument("--status", default=None,

@@ -10,7 +10,7 @@ off by default, and budget-capped.
 - [x] Phase 1 — profile interview, SQLite storage, feedback schema
 - [x] Phase 2 — source adapters (ATS crawlers, Adzuna, JobSpy: Indeed/Google/ZipRecruiter/LinkedIn-guest)
 - [x] Phase 3 — normalization (salary parsing, remote detection) + dedup
-- [ ] Phase 4 — deterministic + embedding scoring
+- [x] Phase 4 — deterministic + embedding scoring
 - [ ] Phase 5 — review dashboard with thumbs up/down
 - [ ] Phase 6 — Ollama rubric scoring + feedback learning
 - [ ] Phase 7 — optional Claude escalation (flag-gated, budget-capped)
@@ -24,6 +24,10 @@ pip install -e .
 For the JobSpy sources (Indeed, Google Jobs, ZipRecruiter, LinkedIn guest):
 ```bash
 pip install -e .[collect]
+```
+For semantic scoring (sentence-transformers; large download, runs fine on CPU):
+```bash
+pip install -e .[score]
 ```
 
 ## Use
@@ -39,7 +43,9 @@ jobscout companies list
 
 jobscout collect                          # run every source
 jobscout collect --source greenhouse,adzuna
-jobscout listings --status new            # quick view of what came in
+jobscout score                            # rank everything against your profile
+jobscout score --no-embed                 # skip the semantic component
+jobscout listings --status new            # quick view, best score first
 ```
 The database is created as `./jobscout.db` (override with `--db path`).
 Profiles are versioned — every save keeps history.

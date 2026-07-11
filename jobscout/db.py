@@ -72,6 +72,13 @@ CREATE TABLE IF NOT EXISTS companies (
     UNIQUE(ats, slug)
 );
 
+CREATE TABLE IF NOT EXISTS embeddings (
+    listing_id INTEGER NOT NULL REFERENCES listings(id),
+    model TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (listing_id, model)
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,
@@ -238,6 +245,23 @@ class Database:
     def set_status(self, listing_id: int, status: str) -> None:
         self.conn.execute(
             "UPDATE listings SET status=? WHERE id=?", (status, listing_id)
+        )
+        self.conn.commit()
+
+    # ---------- embeddings cache ----------
+
+    def get_embedding(self, listing_id: int, model: str) -> Optional[bytes]:
+        row = self.conn.execute(
+            "SELECT vector FROM embeddings WHERE listing_id=? AND model=?",
+            (listing_id, model),
+        ).fetchone()
+        return row["vector"] if row else None
+
+    def save_embedding(self, listing_id: int, model: str,
+                       vector: bytes) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO embeddings (listing_id, model, vector) "
+            "VALUES (?, ?, ?)", (listing_id, model, vector),
         )
         self.conn.commit()
 
