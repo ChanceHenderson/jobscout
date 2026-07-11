@@ -23,7 +23,7 @@ import tempfile
 from pathlib import Path
 
 from .db import DEFAULT_DB, Database
-from .interview import run_interview, summarize
+from .interview import applicant_interview, run_interview, summarize
 from .models import Profile
 
 
@@ -33,6 +33,14 @@ def cmd_profile(args: argparse.Namespace) -> int:
             profile = run_interview(db.load_profile())
             db.save_profile(profile)
             print(summarize(profile))
+            return 0
+
+        if args.action == "applicant":
+            profile = db.load_profile() or Profile()
+            applicant_interview(profile)
+            db.save_profile(profile)
+            answered = sum(1 for v in profile.applicant.values() if v)
+            print(f"Application details saved ({answered} answers).")
             return 0
 
         profile = db.load_profile()
@@ -293,6 +301,68 @@ def cmd_applications(args: argparse.Namespace) -> int:
     return 1
 
 
+def cmd_apply(args: argparse.Namespace) -> int:
+    """Open the posting in a browser, autofill what the profile can
+    answer, and leave submission to the user. Never submits, never ticks
+    consent boxes, never creates accounts."""
+    from .autofill import FormFiller, resume_path, suggest_resume
+    from .llm import OllamaClient
+    from datetime import date
+    with Database(args.db) as db:
+        profile = db.load_profile()
+        if profile is None:
+            print("No profile yet — run: jobscout profile interview")
+            return 1
+        if not profile.applicant:
+            print("No application details on file — run: "
+                  "jobscout profile applicant")
+            return 1
+        listing = db.get_listing(args.listing_id)
+        if listing is None:
+            print(f"No listing {args.listing_id}")
+            return 1
+
+        kind = args.resume or listing.resume or suggest_resume(listing)
+        rpath = resume_path(kind)
+        if not rpath.exists():
+            print(f"Resume not found: {rpath} — run from the project root "
+                  "or fix the resumes folder.")
+            return 1
+
+        client = OllamaClient()
+        llm = client if client.available() else None
+        if llm is None:
+            print("Ollama offline — deterministic filling only; "
+                  "unrecognized fields will be flagged for you.")
+
+        print(f"Opening {listing.company} — {listing.title}")
+        print(f"Resume: {rpath.name}. Filling… the browser will stay open "
+              "for your review; NOTHING is submitted for you.")
+        try:
+            filler = FormFiller(profile, listing, rpath, llm,
+                                headless=args.headless)
+        except ImportError:
+            print("playwright not installed — pip install -e .[apply] "
+                  "&& playwright install chromium")
+            return 1
+
+        # record intent up front: feedback (positive signal) + tracking row
+        db.add_feedback(listing.listing_id, "applied",
+                        "applied via jobscout apply")
+        db.set_status(listing.listing_id, "submitted")
+        app_id = db.add_application(listing.listing_id,
+                                    date.today().isoformat(),
+                                    status="submitted")
+        db.add_application_event(app_id, "applied", date.today().isoformat(),
+                                 "autofill started")
+
+        report = filler.run(keep_open=not args.no_wait)
+        db.set_application_notes(app_id, report.notes())
+        if args.headless or args.no_wait:
+            print(report.summary())
+        return 0
+
+
 def cmd_judge(args: argparse.Namespace) -> int:
     from .judge import judge_listings
     from .llm import OllamaClient, OllamaError
@@ -366,7 +436,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_profile = sub.add_parser("profile", help="manage your professional profile")
-    p_profile.add_argument("action", choices=["interview", "show", "edit"])
+    p_profile.add_argument("action",
+                           choices=["interview", "applicant", "show", "edit"])
     p_profile.set_defaults(func=cmd_profile)
 
     p_comp = sub.add_parser("companies", help="ATS boards to crawl")
@@ -425,6 +496,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="event kind: interview|rejection|offer|screen|…")
     p_apps.add_argument("--note", default="", help="free-text note")
     p_apps.set_defaults(func=cmd_applications)
+
+    p_apply = sub.add_parser(
+        "apply", help="autofill a job application in a browser (you submit)")
+    p_apply.add_argument("listing_id", type=int)
+    p_apply.add_argument("--resume", choices=["standard", "code_editor"],
+                         default="", help="override the suggested resume")
+    p_apply.add_argument("--headless", action="store_true",
+                         help="no visible browser (testing only)")
+    p_apply.add_argument("--no-wait", action="store_true",
+                         help="don't hold the process open until the "
+                              "browser closes")
+    p_apply.set_defaults(func=cmd_apply)
 
     p_judge = sub.add_parser("judge",
                              help="LLM second opinion on the top matches")

@@ -56,6 +56,10 @@ class Profile:
     # short preference notes distilled from feedback reasons; shown to the
     # LLM judge so lessons carry into future rubric scoring
     learned_notes: list[str] = field(default_factory=list)
+    # application-form data (name parts, contact, EEO self-ID, work auth,
+    # links, …) captured by the interview's application section. String
+    # values; keys listed in interview.APPLICANT_QUESTIONS.
+    applicant: dict[str, str] = field(default_factory=dict)
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_json(self) -> str:
@@ -91,6 +95,8 @@ class Listing:
     alt_urls: list[str] = field(default_factory=list)  # duplicate postings elsewhere
     # source-provided pills: employment type, department, category, etc.
     tags: list[str] = field(default_factory=list)
+    # which resume reads better here: "standard" | "code_editor"
+    resume: str = ""
     # scoring
     score: Optional[float] = None
     score_breakdown: dict[str, float] = field(default_factory=dict)

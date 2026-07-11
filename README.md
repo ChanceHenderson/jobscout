@@ -13,7 +13,7 @@ off by default, and budget-capped.
 - [x] Phase 4 — deterministic + embedding scoring
 - [x] Phase 5 — review dashboard with thumbs up/down
 - [x] Phase 6 — Ollama rubric scoring + feedback learning
-- [ ] Phase 7 — optional Claude escalation (flag-gated, budget-capped)
+- [x] Phase 7 — application autofill: browser opens, form fills, you submit
 
 ## Install
 ```bash
@@ -73,6 +73,25 @@ under `ollama`, or `OLLAMA_HOST` / `JOBSCOUT_OLLAMA_MODEL`). Thinking is
 disabled and context capped at 8k so the model stays fully in VRAM.
 `learn` degrades gracefully to deterministic keyword learning when
 Ollama is off.
+
+### Application autofill
+```bash
+pip install -e .[apply] && playwright install chromium
+jobscout profile applicant     # one-time: application form answers
+jobscout apply 42              # or the 🚀 Apply button on the dashboard
+```
+Opens the posting in a real browser and fills what your profile can
+answer: contact details, links, work authorization, EEO self-ID
+(voluntary — skipped answers are just flagged per-form), salary, notice
+period, and the resume upload (`resumes/` holds a standard and a
+code-editor-themed PDF; each listing gets a suggested pick). The local
+LLM interprets fields the matcher doesn't recognize and can draft
+"why us?" answers when `auto_motivation` is on (always flagged for
+review). Hard rules: **it never clicks submit**, never ticks consent
+boxes, never touches CAPTCHAs, and never creates accounts —
+account-walled ATSes (Workday, ADP, iCIMS, Taleo…) open for manual
+filling. Long-form behavioral questions are always left to you and
+listed on the Submitted tab.
 
 ### Adzuna credentials
 The Adzuna source uses their official free API — register at

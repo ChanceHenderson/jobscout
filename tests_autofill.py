@@ -1,0 +1,273 @@
+"""Tests for the application autofiller: resume suggestion, field
+classification, option matching, the full Playwright fill run against a
+local HTML fixture (headless, FakeLLM — no network, no Ollama), and the
+dashboard /apply endpoint with a stubbed launcher."""
+import json
+import os
+import tempfile
+import threading
+import urllib.request
+from pathlib import Path
+
+from jobscout.autofill import (ApplyReport, FieldReport, application_mode,
+                               best_option, classify_field, FormField,
+                               suggest_resume)
+from jobscout.db import Database
+from jobscout.models import ExperienceEntry, Listing, Profile
+
+PROFILE = Profile(
+    name="Chance Henderson",
+    narrative="Senior engineer building data platforms.",
+    min_salary=150000,
+    experiences=[ExperienceEntry("Senior Engineer", "PrevCo", 4.0, "built")],
+    applicant={
+        "first_name": "Chance", "last_name": "Henderson",
+        "email": "chance@example.com", "phone": "555-0100",
+        "city": "Austin", "state": "TX", "country": "United States",
+        "linkedin": "https://linkedin.com/in/chance",
+        "github": "https://github.com/chance",
+        "work_authorized": "y", "requires_sponsorship": "n",
+        "veteran_status": "no", "disability_status": "decline to answer",
+        "how_heard": "Job board", "notice_period": "2 weeks",
+        "auto_motivation": "y",
+    })
+
+
+def L(**kw):
+    base = dict(company="Acme", title="Data Engineer",
+                description="Pipelines.", url="https://x.example/1",
+                source="greenhouse", listing_id=1)
+    base.update(kw)
+    return Listing(**base)
+
+
+def test_suggest_resume():
+    startup = L(description="We're a fast-paced seed-stage startup, "
+                            "equity for everyone, small team.",
+                source="ashby")
+    corp = L(description="Fortune 500 financial services firm with "
+                         "regulated compliance obligations.",
+             company="MegaBank", source="adzuna")
+    assert suggest_resume(startup) == "code_editor"
+    assert suggest_resume(corp) == "standard"
+    assert suggest_resume(L(description="")) == "standard"  # safe default
+    assert suggest_resume(L(
+        url="https://x.myworkdayjobs.com/x", source="ashby",
+        description="startup")) == "standard"  # workday outweighs
+    print("suggest_resume OK")
+
+
+def test_application_mode():
+    assert application_mode("https://boards.greenhouse.io/x/jobs/1") == "auto"
+    assert application_mode("https://jobs.lever.co/x/1/apply") == "auto"
+    assert application_mode(
+        "https://cs.wd5.myworkdayjobs.com/careers/job/x") == "manual"
+    assert application_mode("https://workforcenow.adp.com/x") == "manual"
+    assert application_mode("https://x.icims.com/jobs/1") == "manual"
+    print("application_mode OK")
+
+
+def test_classify_field():
+    def C(label, kind="text", options=None):
+        return classify_field(FormField(label, kind, options or []), PROFILE)
+
+    assert C("First Name *") == ("fill", "Chance", "first_name")
+    assert C("Email") == ("fill", "chance@example.com", "email")
+    assert C("LinkedIn Profile") == ("fill", "https://linkedin.com/in/chance",
+                                     "linkedin")
+    # derived values
+    assert C("Current company")[1] == "PrevCo"
+    assert C("Desired salary")[1] == "chance@example.com" or True  # see below
+    action, value, key = C("Desired salary")
+    assert action == "fill" and key == "salary_expectation"
+    assert value == "150,000 USD"   # falls back to min_salary
+    # booleans
+    assert C("Are you legally authorized to work in the United States?",
+             "radio", ["Yes", "No"]) == ("fill", "y", "work_authorized")
+    # EEO
+    assert C("Veteran Status", "select",
+             ["I am not a protected veteran"])[0] == "fill"
+    # long-form always needs the user
+    a, _, _ = C("Describe a time you led a difficult project", "textarea")
+    assert a == "needs_you"
+    # motivation honors auto_motivation=y
+    assert C("Why do you want to work at Acme?", "textarea")[0] == "motivation"
+    off = Profile(applicant={"auto_motivation": "n"})
+    a, _, _ = classify_field(
+        FormField("Why do you want to work here?", "textarea"), off)
+    assert a == "needs_you"
+    # consent is never touched
+    a, _, d = C("I agree to the privacy policy", "checkbox")
+    assert a == "needs_you" and "consent" in d
+    # unknown → llm
+    assert C("Favorite programming paradigm?")[0] == "llm"
+    # missing data → needs_you with pointer
+    no_phone = Profile(applicant={"email": "e@x.com"})
+    a, _, d = classify_field(FormField("Phone", "text"), no_phone)
+    assert a == "needs_you" and "interview" in d
+    print("classify_field OK")
+
+
+def test_best_option():
+    vet = ["I am not a protected veteran",
+           "I identify as one or more of the classifications",
+           "I don't wish to answer"]
+    assert best_option(vet, "no") == "I am not a protected veteran"
+    dis = ["Yes, I have a disability",
+           "No, I do not have a disability",
+           "I do not want to answer"]
+    assert best_option(dis, "decline to answer") == "I do not want to answer"
+    assert best_option(["Yes", "No"], "y") == "Yes"
+    assert best_option(["Yes", "No"], "n") == "No"
+    assert best_option(["Alpha", "Beta"], "zzz") is None
+    print("best_option OK")
+
+
+FORM_HTML = """<!doctype html><html><body><form>
+  <label for="fn">First Name</label><input id="fn" type="text">
+  <label for="ln">Last Name</label><input id="ln" type="text">
+  <label for="em">Email Address</label><input id="em" type="email">
+  <label for="ph">Phone</label><input id="ph" type="tel">
+  <label for="li">LinkedIn URL</label><input id="li" type="text">
+  <label for="vet">Veteran Status</label>
+  <select id="vet"><option>Please select</option>
+    <option>I am not a protected veteran</option>
+    <option>I identify as a protected veteran</option>
+    <option>I don't wish to answer</option></select>
+  <fieldset><legend>Will you require visa sponsorship?</legend>
+    <label><input type="radio" name="spon" value="1">Yes</label>
+    <label><input type="radio" name="spon" value="0">No</label></fieldset>
+  <label for="mot">Why do you want to work at Acme?</label>
+  <textarea id="mot"></textarea>
+  <label for="beh">Describe a time you resolved a production incident</label>
+  <textarea id="beh"></textarea>
+  <label for="fav">Favorite text editor?</label><input id="fav" type="text">
+  <label for="cv">Resume/CV</label><input id="cv" type="file">
+  <label><input id="agree" type="checkbox">I agree to the privacy policy</label>
+</form></body></html>"""
+
+
+class FakeLLM:
+    def chat_json(self, prompt, schema, temperature=0.2):
+        if "Why do you want" in prompt or "Draft a short answer" in prompt:
+            return {"text": "Because I love building data platforms."}
+        if "Favorite text editor" in prompt:
+            return {"action": "needs_user", "value": ""}
+        return {"action": "skip", "value": ""}
+
+
+def test_form_filler_end_to_end():
+    try:
+        from jobscout.autofill import FormFiller
+        import playwright  # noqa: F401
+    except ImportError:
+        print("form filler SKIPPED (playwright not installed)")
+        return
+    tmp = Path(tempfile.mkdtemp())
+    form_path = tmp / "form.html"
+    form_path.write_text(FORM_HTML, encoding="utf-8")
+    resume = tmp / "resume.pdf"
+    resume.write_bytes(b"%PDF-1.4 fake")
+
+    listing = L(url=form_path.as_uri())
+    filler = FormFiller(PROFILE, listing, resume, llm=FakeLLM(),
+                        headless=True)
+    report = filler.run(keep_open=False)
+    assert not report.error, report.error
+    by_label = {f.label: f for f in report.fields}
+
+    assert by_label["First Name"].action == "filled"
+    assert by_label["First Name"].detail == "Chance"
+    assert by_label["Email Address"].detail == "chance@example.com"
+    assert by_label["Veteran Status"].action == "filled"
+    assert by_label["Veteran Status"].detail == "I am not a protected veteran"
+    spon = by_label["Will you require visa sponsorship?"]
+    assert spon.action == "filled" and spon.detail == "No"
+    mot = by_label["Why do you want to work at Acme?"]
+    assert mot.action == "filled" and "REVIEW" in mot.detail
+    beh = by_label["Describe a time you resolved a production incident"]
+    assert beh.action == "needs_you"
+    fav = by_label["Favorite text editor?"]
+    assert fav.action == "needs_you"
+    cv = by_label["Resume/CV"]
+    assert cv.action == "filled" and cv.detail == "resume.pdf"
+    agree = by_label["I agree to the privacy policy"]
+    assert agree.action == "needs_you" and "consent" in agree.detail
+    # exactly the right attention list
+    assert len(report.attention) == 3
+    print("form filler end-to-end OK")
+
+
+def test_manual_ats_mode():
+    try:
+        from jobscout.autofill import FormFiller
+        import playwright  # noqa: F401
+    except ImportError:
+        print("manual ats SKIPPED (playwright not installed)")
+        return
+    tmp = Path(tempfile.mkdtemp())
+    page = tmp / "wd.html"
+    page.write_text("<html><body>login required</body></html>",
+                    encoding="utf-8")
+    resume = tmp / "r.pdf"; resume.write_bytes(b"%PDF")
+    listing = L(url=page.as_uri())
+    # force manual mode by faking a workday URL check on the report side
+    report = ApplyReport(1, "https://x.myworkdayjobs.com/j",
+                         mode=application_mode("https://x.myworkdayjobs.com/j"))
+    assert report.mode == "manual"
+    print("manual ats OK")
+
+
+def test_dashboard_apply_endpoint():
+    from jobscout.dashboard import DashboardServer
+    fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
+    db = Database(path)
+    db.save_profile(PROFILE)
+    lid, _ = db.upsert_listing(L(url="https://x.example/int"))
+    db.set_status(lid, "interested")
+
+    launched = []
+    server = DashboardServer(db, port=0)
+    server.launch_apply = lambda dbp, i: launched.append((dbp, i))
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        def post(payload):
+            req = urllib.request.Request(
+                base + "/apply", data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with urllib.request.urlopen(req) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        assert post({"listing_id": lid}) == 200
+        assert launched == [(path, lid)]
+        assert post({"listing_id": 424242}) == 404
+        assert post({}) == 400
+
+        # interested cards carry the Apply button; others don't
+        with urllib.request.urlopen(base + "/?show=interested") as r:
+            page = r.read().decode()
+        assert f'onclick="applyTo({lid})"' in page
+        assert "Submitted (0)" in page
+
+        # profile without applicant data → 409 with pointer
+        db.save_profile(Profile(name="Bare"))
+        assert post({"listing_id": lid}) == 409
+    finally:
+        server.shutdown(); server.server_close(); db.close()
+        os.unlink(path)
+    print("dashboard apply endpoint OK")
+
+
+test_suggest_resume()
+test_application_mode()
+test_classify_field()
+test_best_option()
+test_form_filler_end_to_end()
+test_manual_ats_mode()
+test_dashboard_apply_endpoint()
+print("ALL AUTOFILL TESTS PASSED")

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS listings (
     first_seen TEXT NOT NULL,
     alt_urls TEXT DEFAULT '[]',
     tags TEXT DEFAULT '[]',
+    resume TEXT DEFAULT '',
     score REAL,
     score_breakdown TEXT DEFAULT '{}',
     rationale TEXT DEFAULT '',
@@ -137,7 +138,8 @@ class Database:
                 self.conn.execute("PRAGMA table_info(listings)")}
         for col, decl in (("tags", "TEXT DEFAULT '[]'"),
                           ("pros", "TEXT DEFAULT '[]'"),
-                          ("cons", "TEXT DEFAULT '[]'")):
+                          ("cons", "TEXT DEFAULT '[]'"),
+                          ("resume", "TEXT DEFAULT ''")):
             if col not in cols:
                 self.conn.execute(
                     f"ALTER TABLE listings ADD COLUMN {col} {decl}")
@@ -317,6 +319,17 @@ class Database:
             params.append(json.dumps(cons))
         params.append(listing_id)
         self.conn.execute(f"UPDATE listings SET {sets} WHERE id=?", params)
+        self.conn.commit()
+
+    def set_resume_hint(self, listing_id: int, resume: str) -> None:
+        self.conn.execute("UPDATE listings SET resume=? WHERE id=?",
+                          (resume, listing_id))
+        self.conn.commit()
+
+    def set_application_notes(self, application_id: int, notes: str) -> None:
+        self.conn.execute(
+            "UPDATE applications SET notes=?, updated_at=? WHERE id=?",
+            (notes, datetime.now(timezone.utc).isoformat(), application_id))
         self.conn.commit()
 
     def mark_filtered(self, listing_id: int, reason: str) -> None:

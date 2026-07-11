@@ -238,7 +238,7 @@ def score_listings(db: Database, profile: Profile,
     history_vec = None
     if embedder is not None:
         positives = [l for l in all_rows
-                     if l.status in ("applied", "interested")
+                     if l.status in ("applied", "submitted", "interested")
                      and len(l.description) >= HISTORY_MIN_DESC]
         if len(positives) >= HISTORY_MIN_EXAMPLES:
             history_vec = embedder.centroid(positives)
@@ -279,6 +279,10 @@ def score_listings(db: Database, profile: Profile,
         breakdown = {k: round(v, 4) for k, v in components.items()
                      if v is not None}
         db.update_score(l.listing_id, round(score, 4), breakdown, rationale)
+        if not l.resume:  # first scoring decides the resume suggestion
+            from .autofill import suggest_resume
+            l.resume = suggest_resume(l)
+            db.set_resume_hint(l.listing_id, l.resume)
         l.score = score
         report.scored += 1
 

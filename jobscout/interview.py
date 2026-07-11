@@ -104,9 +104,65 @@ def run_interview(existing: Optional[Profile] = None) -> Profile:
     p.industries_excluded = _ask_list("Industries to exclude") or p.industries_excluded
     p.dealbreakers = _ask_list("Any dealbreakers (free text)") or p.dealbreakers
 
+    applicant_interview(p)
+
     print("\nProfile captured. You can edit it anytime with "
           "`jobscout profile edit` or rerun `jobscout profile interview`.\n")
     return p
+
+
+# key, question, hint-default. Everything optional; answers feed the
+# application autofiller. EEO questions are voluntary self-identification —
+# skip any of them and forms will flag those fields for you instead.
+APPLICANT_QUESTIONS = [
+    ("first_name", "First name (as it should appear on applications)", ""),
+    ("last_name", "Last name", ""),
+    ("prefix", "Prefix (Mr/Ms/Dr/… if you use one)", ""),
+    ("pronouns", "Pronouns (e.g. he/him)", ""),
+    ("email", "Email for applications", ""),
+    ("phone", "Phone number", ""),
+    ("street", "Street address", ""),
+    ("city", "City", ""),
+    ("state", "State/province", ""),
+    ("zip", "ZIP/postal code", ""),
+    ("country", "Country", "United States"),
+    ("linkedin", "LinkedIn URL", ""),
+    ("github", "GitHub URL", ""),
+    ("portfolio", "Portfolio/website URL", ""),
+    ("work_authorized", "Legally authorized to work in the US? y/n", "y"),
+    ("requires_sponsorship", "Will you require visa sponsorship? y/n", "n"),
+    ("veteran_status", "Veteran status (yes / no / decline to answer)",
+     "no"),
+    ("disability_status", "Disability status (yes / no / decline to answer)",
+     "decline to answer"),
+    ("gender", "Gender (free text, or 'decline to answer')",
+     "decline to answer"),
+    ("hispanic", "Hispanic/Latino? (yes / no / decline to answer)",
+     "decline to answer"),
+    ("race", "Race/ethnicity (free text, or 'decline to answer')",
+     "decline to answer"),
+    ("notice_period", "Notice period / earliest start (e.g. '2 weeks')",
+     "2 weeks"),
+    ("salary_expectation",
+     "Salary expectation as forms should see it (blank = your minimum)", ""),
+    ("how_heard", "Default answer for 'How did you hear about us?'",
+     "Job board"),
+    ("auto_motivation",
+     "Auto-draft 'why do you want to work here?' answers with the local "
+     "LLM (always flagged for your review)? y/n", "n"),
+]
+
+
+def applicant_interview(p: Profile) -> None:
+    print("\n--- Application details ---")
+    print("Used to autofill job applications. All optional; EEO questions")
+    print("are voluntary self-identification — skipped ones simply get")
+    print("flagged for you on each form.")
+    for key, question, default in APPLICANT_QUESTIONS:
+        current = p.applicant.get(key, "") or default
+        answer = _ask(question, current)
+        if answer:
+            p.applicant[key] = answer
 
 
 def summarize(p: Profile) -> str:

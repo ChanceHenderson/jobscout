@@ -25,6 +25,7 @@ DEFAULT_PORT = 8765
 TABS = {
     "inbox": ("Inbox", ("new", "presented")),
     "interested": ("Interested", ("interested",)),
+    "submitted": ("Submitted", ("submitted",)),
     "applied": ("Applied", ("applied",)),
     "rejected": ("Rejected", ("rejected",)),
     "hidden": ("Hidden", ("hidden",)),
@@ -91,6 +92,24 @@ async function fb(id, verdict) {
   el.classList.add('done');
   setTimeout(() => el.remove(), 300);
 }
+async function applyTo(id) {
+  const btn = document.getElementById('apply-' + id);
+  btn.disabled = true; btn.textContent = 'Opening browser…';
+  const resp = await fetch('/apply', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({listing_id: id})
+  });
+  if (resp.ok) {
+    const el = document.getElementById('card-' + id);
+    el.classList.add('done');
+    setTimeout(() => el.remove(), 300);
+  } else {
+    const err = await resp.json();
+    btn.disabled = false; btn.textContent = '🚀 Apply';
+    alert('Apply failed: ' + (err.error || resp.status));
+  }
+}
 """
 
 
@@ -104,7 +123,7 @@ def _fmt_comp(l: Listing) -> str:
     return "comp not listed"
 
 
-def _render_card(l: Listing) -> str:
+def _render_card(l: Listing, app_note: str = "") -> str:
     e = html.escape
     score = f"{l.score:.2f}" if l.score is not None else "—"
     score_cls = "hi" if (l.score or 0) >= 0.7 else ("lo" if (l.score or 0) < 0.4 else "")
@@ -131,9 +150,23 @@ def _render_card(l: Listing) -> str:
         items = "".join(f"<li>{e(c)}</li>" for c in l.cons)
         verdict += f'<div class="cons"><ul>{items}</ul></div>'
     pills = ""
-    if l.tags:
+    pill_items = list(l.tags[:10])
+    if l.resume:
+        pill_items.insert(0, f"resume: {l.resume}")
+    if pill_items:
         pills = '<div class="pills">' + "".join(
-            f'<span class="pill">{e(t)}</span>' for t in l.tags[:10]) + "</div>"
+            f'<span class="pill">{e(t)}</span>' for t in pill_items) + "</div>"
+
+    # autofill outcome (Submitted tab): what was filled, what needs the user
+    note_html = ""
+    if app_note:
+        cls = "warn" if "NEEDS YOU" in app_note else "note"
+        note_html = f'<div class="{cls}">{e(app_note)}</div>'
+
+    apply_btn = ""
+    if l.status == "interested":
+        apply_btn = (f'<button class="yes" id="apply-{l.listing_id}" '
+                     f'onclick="applyTo({l.listing_id})">🚀 Apply</button>')
     return f"""
 <div class="card" id="card-{l.listing_id}">
   <div class="head">
@@ -145,11 +178,13 @@ def _render_card(l: Listing) -> str:
     · via {e(l.source)}{" · posted " + e(l.posted_at[:10]) if l.posted_at else ""}</div>
   {pills}
   {rationale}
+  {note_html}
   {verdict}
   <details><summary>{first_line}…</summary><pre>{desc}</pre></details>
   <div class="actions">
     <a href="{e(l.url)}" target="_blank"><button>View posting ↗</button></a>
     <input id="reason-{l.listing_id}" placeholder="reason (optional — the learner reads it)">
+    {apply_btn}
     <button class="yes" onclick="fb({l.listing_id}, 'interested')">👍 Interested</button>
     <button class="yes" onclick="fb({l.listing_id}, 'applied')">✅ Applied</button>
     <button class="no" onclick="fb({l.listing_id}, 'rejected')">👎 Reject</button>
@@ -172,7 +207,12 @@ def _render_page(db: Database, tab: str) -> str:
         f'{label} ({counts[key]})</a>'
         for key, (label, _) in TABS.items())
 
-    cards = "\n".join(_render_card(l) for l in rows) if rows else \
+    notes: dict[int, str] = {}
+    if tab == "submitted":
+        notes = {a["listing_id"]: a["notes"] or ""
+                 for a in db.applications()}
+    cards = "\n".join(_render_card(l, notes.get(l.listing_id, ""))
+                      for l in rows) if rows else \
         '<div class="empty">Nothing here. Run <code>jobscout collect</code>' \
         ' and <code>jobscout score</code>.</div>'
 
@@ -189,6 +229,21 @@ def _render_page(db: Database, tab: str) -> str:
 {cards}
 <script>{_SCRIPT}</script>
 </body></html>"""
+
+
+def _launch_apply(db_path: str, listing_id: int) -> None:
+    """Spawn `jobscout apply` detached so filling (browser + LLM, tens of
+    seconds) never blocks the single-threaded dashboard. The subprocess
+    owns the browser window and updates the application notes when done."""
+    import subprocess
+    import sys
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NEW_CONSOLE  # visible progress + report
+    subprocess.Popen(
+        [sys.executable, "-m", "jobscout.cli", "--db", db_path,
+         "apply", str(listing_id)],
+        creationflags=flags)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -228,7 +283,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send(404, "not found", "text/plain")
 
     def do_POST(self):
-        if urlparse(self.path).path != "/feedback":
+        path = urlparse(self.path).path
+        if path == "/apply":
+            self._handle_apply()
+            return
+        if path != "/feedback":
             self._send(404, "not found", "text/plain")
             return
         length = int(self.headers.get("Content-Length", 0))
@@ -259,10 +318,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send(200, '{"ok": true}', "application/json")
 
 
+    def _handle_apply(self):
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+            listing_id = int(body["listing_id"])
+        except (ValueError, KeyError, json.JSONDecodeError):
+            self._send(400, '{"error": "bad request"}', "application/json")
+            return
+        db = self.server.db
+        listing = db.get_listing(listing_id)
+        if listing is None:
+            self._send(404, '{"error": "no such listing"}', "application/json")
+            return
+        profile = db.load_profile()
+        if profile is None or not profile.applicant:
+            self._send(409, '{"error": "no application details on file - '
+                            'run: jobscout profile applicant"}',
+                       "application/json")
+            return
+        # the subprocess records status/feedback/tracking itself; here we
+        # only launch it and answer fast
+        self.server.launch_apply(str(db.path), listing_id)
+        self._send(200, '{"ok": true}', "application/json")
+
+
 class DashboardServer(HTTPServer):
     def __init__(self, db: Database, port: int = DEFAULT_PORT):
         super().__init__(("127.0.0.1", port), DashboardHandler)
         self.db = db
+        self.launch_apply = _launch_apply  # swappable in tests
 
 
 def serve(db: Database, port: int = DEFAULT_PORT,

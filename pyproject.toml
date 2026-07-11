@@ -10,6 +10,7 @@ dependencies = ["requests>=2.31", "rapidfuzz>=3.0"]
 collect = ["python-jobspy>=1.1.79"]  # Indeed/Google/ZipRecruiter/LinkedIn-guest
 score = ["sentence-transformers>=2.7"]
 imports = ["openpyxl>=3.1"]          # Excel application-spreadsheet import
+apply = ["playwright>=1.40"]         # browser autofill (then: playwright install chromium)
 ui = ["rich>=13.0"]
 
 [project.scripts]
