@@ -87,12 +87,25 @@ def main():
         fb = db.unprocessed_feedback()
         assert len(fb) == 1 and fb[0]["reason"] == "love the stack"
 
+        # applied: feedback row + application tracking row, both created
+        id_app, _ = db.upsert_listing(Listing(
+            company="AppCo", title="Data Engineer", description="x",
+            url="https://x.example/applied", source="lever"))
+        status, _ = _post(base, "/feedback",
+                          {"listing_id": id_app, "verdict": "applied"})
+        assert status == 200
+        assert db.get_listing(id_app).status == "applied"
+        app = db.application_for_listing(id_app)
+        assert app is not None and app["status"] == "applied"
+        _, page = _get(base, "/?show=applied")
+        assert "AppCo" in page
+
         # hide is not feedback — status only, no feedback row
         status, _ = _post(base, "/feedback",
                           {"listing_id": id_meh, "verdict": "hidden"})
         assert status == 200
         assert db.get_listing(id_meh).status == "hidden"
-        assert len(db.unprocessed_feedback()) == 1
+        assert len(db.unprocessed_feedback()) == 2  # interested + applied
 
         # tabs reflect the moves
         _, page = _get(base, "/?show=interested")

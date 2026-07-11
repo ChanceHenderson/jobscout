@@ -8,6 +8,7 @@ Commands:
     jobscout serve [--port N] [--no-browser]     review dashboard (thumbs up/down)
     jobscout judge [--top N] [--rejudge]         LLM second opinion on top matches
     jobscout learn [--no-llm]                    absorb feedback into the profile
+    jobscout applications import|list|add|event  track applications
     jobscout listings [--status new] [--limit N] quick view of stored jobs
 """
 from __future__ import annotations
@@ -170,6 +171,71 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_applications(args: argparse.Namespace) -> int:
+    with Database(args.db) as db:
+        if args.action == "import":
+            from .applications import import_applications
+            path = Path(args.target)
+            if not args.target or not path.exists():
+                print("Usage: jobscout applications import <file.csv|.xlsx>")
+                return 1
+            report = import_applications(db, path)
+            print(report.summary())
+            return 0
+
+        if args.action == "list":
+            rows = db.applications(status=args.status or None)
+            if not rows:
+                print("No applications tracked. "
+                      "jobscout applications import <file>")
+                return 0
+            for a in rows:
+                events = db.application_events(a["id"])
+                last = (f" | last: {events[-1]['event']} "
+                        f"{events[-1]['event_date'] or events[-1]['note']}"
+                        if events else "")
+                print(f"[{a['listing_id']:4d}] {a['status']:13s} "
+                      f"applied {a['applied_at'] or '   ?    '}  "
+                      f"{a['company']} - {a['title']}{last}")
+            print(f"\n{len(rows)} applications.")
+            return 0
+
+        if args.action == "add":
+            if not args.target.isdigit():
+                print("Usage: jobscout applications add <listing_id> [--date D]")
+                return 1
+            lid = int(args.target)
+            if db.get_listing(lid) is None:
+                print(f"No listing {lid}")
+                return 1
+            from datetime import date
+            when = args.date or date.today().isoformat()
+            db.add_feedback(lid, "applied", "applied via CLI")
+            app_id = db.add_application(lid, when)
+            db.add_application_event(app_id, "applied", when)
+            print(f"Tracking application for listing {lid} (applied {when})")
+            return 0
+
+        if args.action == "event":
+            if not args.target.isdigit() or not args.event:
+                print("Usage: jobscout applications event <listing_id> "
+                      "--event interview|rejection|offer|… [--date D] [--note N]")
+                return 1
+            app = db.application_for_listing(int(args.target))
+            if app is None:
+                print(f"No application tracked for listing {args.target}")
+                return 1
+            db.add_application_event(app["id"], args.event, args.date,
+                                     args.note)
+            status = {"rejection": "rejected", "interview": "interviewing",
+                      "screen": "interviewing", "offer": "offer"}.get(
+                          args.event, app["status"])
+            db.set_application_status(app["id"], status)
+            print(f"Recorded {args.event}; application status: {status}")
+            return 0
+    return 1
+
+
 def cmd_judge(args: argparse.Namespace) -> int:
     from .judge import judge_listings
     from .llm import OllamaClient, OllamaError
@@ -280,6 +346,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--no-browser", action="store_true",
                          help="don't auto-open the browser")
     p_serve.set_defaults(func=cmd_serve)
+
+    p_apps = sub.add_parser("applications",
+                            help="track jobs you've applied to")
+    p_apps.add_argument("action", choices=["import", "list", "add", "event"])
+    p_apps.add_argument("target", nargs="?", default="",
+                        help="file path (import) or listing id (add/event)")
+    p_apps.add_argument("--status", default="",
+                        help="filter for list: applied|interviewing|…")
+    p_apps.add_argument("--date", default="", help="event date (YYYY-MM-DD)")
+    p_apps.add_argument("--event", default="",
+                        help="event kind: interview|rejection|offer|screen|…")
+    p_apps.add_argument("--note", default="", help="free-text note")
+    p_apps.set_defaults(func=cmd_applications)
 
     p_judge = sub.add_parser("judge",
                              help="LLM second opinion on the top matches")

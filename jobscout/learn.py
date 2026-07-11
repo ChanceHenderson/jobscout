@@ -142,7 +142,8 @@ def learn(db: Database, profile: Profile,
     weights = {t: w for t, w in weights.items() if abs(w) >= PRUNE_BELOW}
 
     for r in rows:
-        sign = 1 if r["verdict"] == "interested" else -1
+        # "applied" is the strongest positive: the user hand-picked it
+        sign = 1 if r["verdict"] in ("interested", "applied") else -1
         for term in extract_terms(r["title"], max_terms=6):
             _bump(weights, term, sign * TERM_DELTA, report)
         if r["reason"]:
@@ -151,7 +152,8 @@ def learn(db: Database, profile: Profile,
 
     if client is not None:
         try:
-            out = client.chat_json(_llm_prompt(rows), LEARN_SCHEMA)
+            # cap the batch so a big import stays inside the 8k context
+            out = client.chat_json(_llm_prompt(rows[:60]), LEARN_SCHEMA)
             for term in out.get("liked_terms", []):
                 _bump(weights, term, LLM_DELTA, report)
             for term in out.get("disliked_terms", []):

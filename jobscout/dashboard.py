@@ -25,6 +25,7 @@ DEFAULT_PORT = 8765
 TABS = {
     "inbox": ("Inbox", ("new", "presented")),
     "interested": ("Interested", ("interested",)),
+    "applied": ("Applied", ("applied",)),
     "rejected": ("Rejected", ("rejected",)),
     "hidden": ("Hidden", ("hidden",)),
 }
@@ -150,6 +151,7 @@ def _render_card(l: Listing) -> str:
     <a href="{e(l.url)}" target="_blank"><button>View posting ↗</button></a>
     <input id="reason-{l.listing_id}" placeholder="reason (optional — the learner reads it)">
     <button class="yes" onclick="fb({l.listing_id}, 'interested')">👍 Interested</button>
+    <button class="yes" onclick="fb({l.listing_id}, 'applied')">✅ Applied</button>
     <button class="no" onclick="fb({l.listing_id}, 'rejected')">👎 Reject</button>
     <button onclick="fb({l.listing_id}, 'hidden')">Hide</button>
   </div>
@@ -238,7 +240,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except (ValueError, KeyError, json.JSONDecodeError):
             self._send(400, '{"error": "bad request"}', "application/json")
             return
-        if verdict not in ("interested", "rejected", "hidden"):
+        if verdict not in ("interested", "applied", "rejected", "hidden"):
             self._send(400, '{"error": "bad verdict"}', "application/json")
             return
         db = self.server.db
@@ -249,6 +251,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             db.set_status(listing_id, "hidden")  # not a training signal
         else:
             db.add_feedback(listing_id, verdict, reason)
+            if verdict == "applied":  # start tracking the application too
+                from datetime import date
+                app_id = db.add_application(listing_id, date.today().isoformat())
+                db.add_application_event(app_id, "applied",
+                                         date.today().isoformat())
         self._send(200, '{"ok": true}', "application/json")
 
 

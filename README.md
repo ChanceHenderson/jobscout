@@ -49,7 +49,18 @@ jobscout serve                            # review dashboard at localhost:8765
 jobscout judge                            # local-LLM second opinion on top matches
 jobscout learn                            # fold your thumbs/reasons into the profile
 jobscout listings --status new            # quick view, best score first
+
+# application tracking (also feeds the learner with hand-picked positives)
+jobscout applications import my_apps.xlsx # or .csv; columns auto-detected
+jobscout applications list
+jobscout applications add 42 --date 2026-07-11
+jobscout applications event 42 --event interview --date 2026-07-18
 ```
+The importer looks for title/company/link/applied-date columns by header
+(case-insensitive) and turns any rejection/interview/offer columns into
+dated events. Excel needs `pip install -e .[imports]`. Every imported
+row counts as an "applied" verdict — the strongest positive signal —
+so run `jobscout learn` afterwards.
 The database is created as `./jobscout.db` (override with `--db path`).
 Profiles are versioned — every save keeps history.
 

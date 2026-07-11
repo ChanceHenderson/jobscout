@@ -75,6 +75,24 @@ CREATE TABLE IF NOT EXISTS companies (
     UNIQUE(ats, slug)
 );
 
+CREATE TABLE IF NOT EXISTS applications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_id INTEGER NOT NULL UNIQUE REFERENCES listings(id),
+    applied_at TEXT,                  -- date the user applied
+    status TEXT DEFAULT 'applied',    -- applied | interviewing | offer |
+                                      -- rejected | withdrawn | …
+    notes TEXT DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS application_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    application_id INTEGER NOT NULL REFERENCES applications(id),
+    event TEXT NOT NULL,              -- applied | interview | rejection | …
+    event_date TEXT,
+    note TEXT DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS seen_urls (
     url TEXT PRIMARY KEY,
     first_seen TEXT NOT NULL
@@ -314,6 +332,62 @@ class Database:
             "UPDATE listings SET status=? WHERE id=?", (status, listing_id)
         )
         self.conn.commit()
+
+    # ---------- applications ----------
+
+    def add_application(self, listing_id: int, applied_at: str = "",
+                        status: str = "applied", notes: str = "") -> int:
+        """One application per listing; re-adding returns the existing id."""
+        now = datetime.now(timezone.utc).isoformat()
+        existing = self.conn.execute(
+            "SELECT id FROM applications WHERE listing_id=?", (listing_id,)
+        ).fetchone()
+        if existing:
+            return existing["id"]
+        cur = self.conn.execute(
+            "INSERT INTO applications (listing_id, applied_at, status, "
+            "notes, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (listing_id, applied_at, status, notes, now))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def add_application_event(self, application_id: int, event: str,
+                              event_date: str = "", note: str = "") -> int:
+        cur = self.conn.execute(
+            "INSERT INTO application_events (application_id, event, "
+            "event_date, note) VALUES (?, ?, ?, ?)",
+            (application_id, event, event_date, note))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def set_application_status(self, application_id: int,
+                               status: str) -> None:
+        self.conn.execute(
+            "UPDATE applications SET status=?, updated_at=? WHERE id=?",
+            (status, datetime.now(timezone.utc).isoformat(), application_id))
+        self.conn.commit()
+
+    def applications(self, status: Optional[str] = None) -> list[dict]:
+        """Applications joined with their listing, newest first."""
+        sql = ("SELECT a.*, l.company, l.title, l.url FROM applications a "
+               "JOIN listings l ON l.id = a.listing_id")
+        params: tuple = ()
+        if status:
+            sql += " WHERE a.status=?"
+            params = (status,)
+        sql += " ORDER BY a.applied_at DESC, a.id DESC"
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def application_events(self, application_id: int) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM application_events WHERE application_id=? "
+            "ORDER BY event_date, id", (application_id,)).fetchall()]
+
+    def application_for_listing(self, listing_id: int) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT * FROM applications WHERE listing_id=?", (listing_id,)
+        ).fetchone()
+        return dict(row) if row else None
 
     # ---------- seen-URL cache ----------
 
