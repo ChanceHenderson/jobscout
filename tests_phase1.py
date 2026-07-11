@@ -95,6 +95,33 @@ def test_seen_backfill():
     print("seen backfill OK")
 
 
+def test_concurrent_connections():
+    """WAL mode: a second process-like connection can write while the
+    first holds the file open (background judge + foreground collect)."""
+    fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
+    db1 = Database(path)
+    db2 = Database(path)
+    try:
+        mode = db1.conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert mode == "wal"
+        id1, _ = db1.upsert_listing(Listing(
+            company="A", title="T", description="d",
+            url="https://x.example/1", source="s"))
+        db2.update_score(id1, 0.5, {}, "from second connection")
+        db2.upsert_listing(Listing(company="B", title="T2", description="d",
+                                   url="https://x.example/2", source="s"))
+        assert db1.get_listing(id1).score == 0.5
+        assert len(db1.all_listings()) == 2
+    finally:
+        db1.close(); db2.close()
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.unlink(path + suffix)
+            except OSError:
+                pass
+    print("concurrent connections OK")
+
+
 def test_migration():
     """Opening a DB created before tags/pros/cons existed adds the columns."""
     import sqlite3
@@ -119,6 +146,7 @@ def test_migration():
 
 test_profile_roundtrip()
 test_db()
+test_concurrent_connections()
 test_seen_urls()
 test_seen_backfill()
 test_migration()

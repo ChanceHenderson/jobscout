@@ -49,6 +49,7 @@ jobscout score --no-embed                 # skip the semantic component
 jobscout serve                            # review dashboard at localhost:8765
 jobscout judge                            # local-LLM second opinion, top 25
 jobscout judge --all                      # judge the whole inbox (resumable)
+jobscout judge --new                      # post-collect: score + judge what's new
 jobscout learn                            # fold your thumbs/reasons into the profile
 jobscout purge [--strict]                 # cull inbox by current rules
 jobscout listings --status new            # quick view, best score first

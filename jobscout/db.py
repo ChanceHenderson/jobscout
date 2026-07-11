@@ -124,9 +124,15 @@ class Database:
         self.path = Path(path)
         # check_same_thread=False: the dashboard handles requests on its
         # (single) server thread while the connection is made on the main
-        # thread; access is never concurrent.
-        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        # thread; access is never concurrent within a process.
+        # timeout + WAL: separate processes DO run concurrently now (a
+        # background judge --all while collect/score/serve run) — WAL lets
+        # readers and one writer coexist instead of throwing
+        # "database is locked".
+        self.conn = sqlite3.connect(self.path, check_same_thread=False,
+                                    timeout=30.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         self._migrate()
         self.conn.commit()

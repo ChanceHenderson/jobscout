@@ -6,7 +6,7 @@ Commands:
     jobscout collect [--source a,b] [--limit N]  fetch listings
     jobscout score [--rescore] [--no-embed]      score fit against profile
     jobscout serve [--port N] [--no-browser]     review dashboard (thumbs up/down)
-    jobscout judge [--top N|--all] [--rejudge]   LLM second opinion on matches
+    jobscout judge [--top N|--all|--new] [--rejudge]  LLM second opinion
     jobscout learn [--no-llm]                    absorb feedback into the profile
     jobscout applications import|backfill|list|add|event  track applications
     jobscout purge [--strict]                    cull the inbox by current rules
@@ -376,7 +376,23 @@ def cmd_judge(args: argparse.Namespace) -> int:
             print(f"Ollama isn't reachable at {client.host}. "
                   "Start it (ollama serve) and retry.")
             return 1
-        top = None if getattr(args, "all", False) else args.top
+
+        if args.new:
+            # post-collect convenience: fresh listings have no mechanical
+            # score yet, and judge needs one to blend against — score
+            # first, then judge everything still unjudged
+            from .scoring import Embedder, score_listings
+            embedder = None
+            try:
+                embedder = Embedder(db)
+            except ImportError:
+                pass
+            score_report = score_listings(db, profile, embedder=embedder)
+            if score_report.scored or score_report.filtered:
+                print(f"Scored {score_report.scored} new listings "
+                      f"({score_report.filtered} hard-filtered).")
+
+        top = None if (args.all or args.new) else args.top
         eligible = sum(1 for l in db.all_listings()
                        if l.status in ("new", "presented")
                        and l.score is not None
@@ -536,6 +552,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_judge.add_argument("--all", action="store_true",
                          help="judge every eligible inbox listing, not just "
                               "the top N (best-scored first; resumable)")
+    p_judge.add_argument("--new", action="store_true",
+                         help="post-collect: score anything unscored, then "
+                              "judge everything not yet judged")
     p_judge.add_argument("--rejudge", action="store_true",
                          help="re-judge listings that already have an LLM verdict")
     p_judge.add_argument("--model", default="",
