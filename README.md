@@ -9,7 +9,7 @@ off by default, and budget-capped.
 ## Status
 - [x] Phase 1 — profile interview, SQLite storage, feedback schema
 - [x] Phase 2 — source adapters (ATS crawlers, Adzuna, JobSpy: Indeed/Google/ZipRecruiter/LinkedIn-guest)
-- [ ] Phase 3 — normalization (salary parsing, remote detection) + dedup
+- [x] Phase 3 — normalization (salary parsing, remote detection) + dedup
 - [ ] Phase 4 — deterministic + embedding scoring
 - [ ] Phase 5 — review dashboard with thumbs up/down
 - [ ] Phase 6 — Ollama rubric scoring + feedback learning

@@ -1,0 +1,133 @@
+"""Listing normalization: salary extraction from description text,
+arrangement refinement, and company-name canonicalization for dedup.
+
+All heuristics are deliberately conservative — a missed salary just stays
+blank, but a false positive would poison scoring and filtering later.
+"""
+from __future__ import annotations
+
+import re
+
+from .models import Listing
+from .sources.base import detect_arrangement
+
+# ---------- company names ----------
+
+_LEGAL_SUFFIXES = re.compile(
+    r",?\s+(inc|incorporated|llc|ltd|limited|corp|corporation|co|company|"
+    r"gmbh|plc|sa|ag)\.?$", re.I)
+_PUNCT = re.compile(r"[^\w\s]")
+
+
+def normalize_company(name: str) -> str:
+    """"Acme, Inc." / "ACME Inc" / "acme" all map to "acme"."""
+    n = name.strip().lower()
+    prev = None
+    while prev != n:  # peel stacked suffixes: "Acme Co, Inc."
+        prev = n
+        n = _LEGAL_SUFFIXES.sub("", n)
+    n = _PUNCT.sub("", n)
+    return re.sub(r"\s+", " ", n).strip()
+
+
+# ---------- salary parsing ----------
+
+_CUR_SYMBOLS = {"$": "USD", "£": "GBP", "€": "EUR"}
+_NUM = r"\d{1,3}(?:,\d{3})*(?:\.\d+)?\s*[kK]?"
+_RANGE_RE = re.compile(
+    rf"([$£€])\s*({_NUM})\s*(?:-|–|—|to|through)\s*(?:[$£€]\s*)?({_NUM})")
+_SINGLE_RE = re.compile(rf"(?:up to|starting at|from)\s+([$£€])\s*({_NUM})", re.I)
+_HOURLY_CONTEXT = re.compile(r"(per\s+hour|hourly|/\s*hr\b|an\s+hour)", re.I)
+_ANNUAL_HOURS = 2080
+
+# sanity bounds: annual figures outside these are almost certainly not salary
+# (e.g. "401(k)", "$500 stipend", "$5,000,000 revenue")
+_MIN_ANNUAL, _MAX_ANNUAL = 20_000, 2_000_000
+_MIN_HOURLY, _MAX_HOURLY = 12, 600
+
+
+def _to_number(raw: str) -> float:
+    raw = raw.strip().replace(",", "")
+    mult = 1000 if raw[-1] in "kK" else 1
+    if mult == 1000:
+        raw = raw[:-1]
+    return float(raw) * mult
+
+
+def parse_salary(text: str) -> tuple[int | None, int | None, str, str]:
+    """Extract (salary_min, salary_max, currency, matched_text) from free
+    text. Hourly figures are annualized; the matched snippet is preserved
+    so the original wording is never lost."""
+    if not text:
+        return None, None, "USD", ""
+    for m in _RANGE_RE.finditer(text):
+        symbol, lo_raw, hi_raw = m.group(1), m.group(2), m.group(3)
+        lo, hi = _to_number(lo_raw), _to_number(hi_raw)
+        if lo > hi:
+            continue
+        window = text[m.end():m.end() + 30]
+        hourly = bool(_HOURLY_CONTEXT.search(window))
+        if hourly:
+            if not (_MIN_HOURLY <= lo <= _MAX_HOURLY and hi <= _MAX_HOURLY):
+                continue
+            lo, hi = lo * _ANNUAL_HOURS, hi * _ANNUAL_HOURS
+        else:
+            # bare numbers under 1000 in salary context mean thousands
+            # ("$150 - $180K" happens; only trust it when the high end says k)
+            if hi < 1000:
+                continue
+            if lo < 1000:
+                lo *= 1000
+            if not (_MIN_ANNUAL <= lo <= _MAX_ANNUAL
+                    and _MIN_ANNUAL <= hi <= _MAX_ANNUAL):
+                continue
+        snippet = text[m.start():m.end() + (30 if hourly else 0)].strip()
+        return int(lo), int(hi), _CUR_SYMBOLS[symbol], snippet
+    m = _SINGLE_RE.search(text)
+    if m:
+        val = _to_number(m.group(2))
+        if _MIN_ANNUAL <= val <= _MAX_ANNUAL:
+            return None, int(val), _CUR_SYMBOLS[m.group(1)], m.group(0)
+    return None, None, "USD", ""
+
+
+# ---------- arrangement refinement ----------
+
+_STRONG_REMOTE = re.compile(
+    r"\b(fully remote|100% remote|remote.first|remote only|"
+    r"work from anywhere)\b", re.I)
+
+
+def refine_arrangement(listing: Listing) -> str:
+    """Fill in arrangement from the description when the source metadata
+    didn't say. Strong phrases only — 'collaborate with remote teams' must
+    not flip an onsite job."""
+    if listing.arrangement != "unknown":
+        return listing.arrangement
+    desc = listing.description[:4000]
+    if _STRONG_REMOTE.search(desc):
+        return "remote"
+    detected = detect_arrangement(listing.location)
+    if detected != "unknown":
+        return detected
+    return "unknown"
+
+
+# ---------- entry point ----------
+
+def normalize_listing(listing: Listing) -> Listing:
+    """Mutates and returns the listing. Called on everything a source
+    adapter fetched, before dedup/storage."""
+    listing.company = listing.company.strip()
+    listing.title = listing.title.strip()
+    listing.location = listing.location.strip()
+    if listing.salary_min is None and listing.salary_max is None:
+        text = listing.salary_raw or listing.description
+        lo, hi, cur, snippet = parse_salary(text)
+        if lo or hi:
+            listing.salary_min, listing.salary_max = lo, hi
+            listing.salary_currency = cur
+            if not listing.salary_raw:
+                listing.salary_raw = snippet
+    listing.arrangement = refine_arrangement(listing)
+    return listing

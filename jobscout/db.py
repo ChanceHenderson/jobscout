@@ -149,25 +149,56 @@ class Database:
         self.conn.commit()
         return cur.lastrowid, True
 
-    def merge_duplicate(self, canonical_id: int, dup: Listing) -> None:
-        """Fold a duplicate posting into an existing canonical row."""
+    def get_by_url(self, url: str) -> Optional[Listing]:
         row = self.conn.execute(
-            "SELECT alt_urls, salary_min, url FROM listings WHERE id=?",
+            "SELECT * FROM listings WHERE url=?", (url,)
+        ).fetchone()
+        return self._row_to_listing(row) if row else None
+
+    def merge_duplicate(self, canonical_id: int, dup: Listing) -> None:
+        """Fold a duplicate posting into an existing canonical row. The dup
+        may carry data the canonical lacks (mirrors often add salary, and
+        ATS rows beat truncated aggregator descriptions)."""
+        row = self.conn.execute(
+            "SELECT alt_urls, salary_min, url, description, location, "
+            "arrangement FROM listings WHERE id=?",
             (canonical_id,),
         ).fetchone()
         alts = set(json.loads(row["alt_urls"]))
         if dup.url != row["url"]:
             alts.add(dup.url)
         updates = {"alt_urls": json.dumps(sorted(alts))}
-        # a duplicate sometimes carries salary the canonical lacks
         if row["salary_min"] is None and dup.salary_min is not None:
             updates["salary_min"] = dup.salary_min
             updates["salary_max"] = dup.salary_max
             updates["salary_raw"] = dup.salary_raw
+        if len(dup.description) > len(row["description"] or ""):
+            updates["description"] = dup.description
+        if not row["location"] and dup.location:
+            updates["location"] = dup.location
+        if row["arrangement"] == "unknown" and dup.arrangement != "unknown":
+            updates["arrangement"] = dup.arrangement
         sets = ", ".join(f"{k}=?" for k in updates)
         self.conn.execute(
             f"UPDATE listings SET {sets} WHERE id=?",
             (*updates.values(), canonical_id),
+        )
+        self.conn.commit()
+
+    def promote_canonical(self, canonical_id: int, new_url: str,
+                          new_source: str) -> None:
+        """A better source arrived for a stored job: swap in its URL/source
+        as canonical, folding the old URL into alt_urls. Caller guarantees
+        new_url isn't already a listing row (URLs are UNIQUE)."""
+        row = self.conn.execute(
+            "SELECT url, alt_urls FROM listings WHERE id=?", (canonical_id,)
+        ).fetchone()
+        alts = set(json.loads(row["alt_urls"]))
+        alts.add(row["url"])
+        alts.discard(new_url)
+        self.conn.execute(
+            "UPDATE listings SET url=?, source=?, alt_urls=? WHERE id=?",
+            (new_url, new_source, json.dumps(sorted(alts)), canonical_id),
         )
         self.conn.commit()
 

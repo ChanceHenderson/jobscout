@@ -1,9 +1,11 @@
-"""Collection orchestrator: run source adapters, store what they return.
+"""Collection orchestrator: run source adapters, normalize and store what
+they return with cross-source dedup.
 
 Each source runs independently and records a row in `runs`; an adapter
 blowing up (missing credentials, network down, site blocking) is captured
-as that run's error and the next source still executes. Cross-source dedup
-is phase 3 — here only exact-URL upserts collapse repeats.
+as that run's error and the next source still executes. Sources run in
+canonical-priority order (ATS first), so most duplicates merge into the
+direct posting rather than needing promotion later.
 """
 from __future__ import annotations
 
@@ -11,7 +13,9 @@ import traceback
 from dataclasses import dataclass, field
 
 from .db import Database
+from .dedup import DedupIndex, ingest, source_priority
 from .models import Profile
+from .normalize import normalize_listing
 from .sources import ADAPTERS, ATS_SOURCES
 from .sources.base import PoliteSession, SearchQuery
 
@@ -22,6 +26,7 @@ class SourceResult:
     fetched: int = 0
     inserted: int = 0
     refreshed: int = 0
+    merged: int = 0
     error: str = ""
 
 
@@ -36,9 +41,12 @@ class CollectReport:
                 lines.append(f"  {r.source:16s} ERROR: {r.error}")
             else:
                 lines.append(f"  {r.source:16s} fetched {r.fetched:4d}  "
-                             f"new {r.inserted:4d}  refreshed {r.refreshed:4d}")
+                             f"new {r.inserted:4d}  merged {r.merged:4d}  "
+                             f"refreshed {r.refreshed:4d}")
         total_new = sum(r.inserted for r in self.results)
-        lines.append(f"Total new listings: {total_new}")
+        total_merged = sum(r.merged for r in self.results)
+        lines.append(f"Total: {total_new} new listings, "
+                     f"{total_merged} duplicates merged")
         return "\n".join(lines)
 
 
@@ -48,8 +56,13 @@ def run_collect(db: Database, profile: Profile,
     query = SearchQuery.from_profile(profile, max_results=max_results)
     http = PoliteSession()  # shared so pacing applies across adapters
     report = CollectReport()
+    index = DedupIndex(db.all_listings())
 
-    for name in sources or list(ADAPTERS):
+    # ATS sources first so the canonical posting is usually already stored
+    # when its aggregator mirrors arrive
+    ordered = sorted(sources or list(ADAPTERS),
+                     key=lambda n: source_priority(n))
+    for name in ordered:
         if name not in ADAPTERS:
             report.results.append(SourceResult(name, error="unknown source"))
             continue
@@ -69,14 +82,16 @@ def run_collect(db: Database, profile: Profile,
             for listing in listings:
                 if not listing.url:
                     continue
-                _, new = db.upsert_listing(listing)
-                if new:
+                outcome = ingest(db, index, normalize_listing(listing))
+                if outcome == "new":
                     result.inserted += 1
+                elif outcome == "merged":
+                    result.merged += 1
                 else:
                     result.refreshed += 1
         except Exception as e:  # noqa: BLE001 — one source must not kill the run
             result.error = f"{type(e).__name__}: {e}"
             traceback.print_exc()
         db.finish_run(run_id, result.fetched, result.inserted,
-                      result.refreshed, result.error)
+                      result.merged, result.error)
     return report
