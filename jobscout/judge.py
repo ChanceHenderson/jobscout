@@ -112,9 +112,12 @@ class JudgeReport:
 
 
 def judge_listings(db: Database, profile: Profile, client: OllamaClient,
-                   top: int = 25, rejudge: bool = False,
+                   top: int | None = 25, rejudge: bool = False,
                    statuses: tuple[str, ...] = ("new", "presented"),
-                   ) -> JudgeReport:
+                   on_result=None) -> JudgeReport:
+    """top=None judges everything eligible. Best-mechanical-score first,
+    each verdict committed as it lands — an interrupted run keeps its
+    progress and the next run resumes with what's still unjudged."""
     report = JudgeReport()
     candidates = [l for l in db.all_listings()
                   if l.status in statuses and l.score is not None]
@@ -122,7 +125,7 @@ def judge_listings(db: Database, profile: Profile, client: OllamaClient,
 
     picked: list[Listing] = []
     for l in candidates:
-        if len(picked) >= top:
+        if top is not None and len(picked) >= top:
             break
         if l.rationale.startswith("dealbreaker"):
             report.skipped_dealbreaker += 1
@@ -151,6 +154,8 @@ def judge_listings(db: Database, profile: Profile, client: OllamaClient,
                         pros=pros, cons=cons)
         report.results.append((new_score, l.score, l))
         report.judged += 1
+        if on_result is not None:
+            on_result(new_score, l.score, l, report.judged, len(picked))
 
     report.results.sort(key=lambda r: r[0], reverse=True)
     return report

@@ -6,7 +6,7 @@ Commands:
     jobscout collect [--source a,b] [--limit N]  fetch listings
     jobscout score [--rescore] [--no-embed]      score fit against profile
     jobscout serve [--port N] [--no-browser]     review dashboard (thumbs up/down)
-    jobscout judge [--top N] [--rejudge]         LLM second opinion on top matches
+    jobscout judge [--top N|--all] [--rejudge]   LLM second opinion on matches
     jobscout learn [--no-llm]                    absorb feedback into the profile
     jobscout applications import|backfill|list|add|event  track applications
     jobscout purge [--strict]                    cull the inbox by current rules
@@ -376,10 +376,30 @@ def cmd_judge(args: argparse.Namespace) -> int:
             print(f"Ollama isn't reachable at {client.host}. "
                   "Start it (ollama serve) and retry.")
             return 1
-        print(f"Judging with {client.model} — a few seconds per listing…")
+        top = None if getattr(args, "all", False) else args.top
+        eligible = sum(1 for l in db.all_listings()
+                       if l.status in ("new", "presented")
+                       and l.score is not None
+                       and not l.rationale.startswith("dealbreaker")
+                       and (args.rejudge or "llm" not in l.score_breakdown))
+        n = eligible if top is None else min(top, eligible)
+        print(f"Judging {n} listings with {client.model} "
+              f"(~{n * 5 // 60 or 1} min at ~5s each; Ctrl+C-safe — "
+              "every verdict is saved as it lands).")
+
+        def progress(new, old, l, done, total):
+            arrow = "+" if new > old else ("-" if new < old else "=")
+            print(f"  [{done}/{total}] {old:.2f} -> {new:.2f} {arrow}  "
+                  f"{l.company} - {l.title}"[:100], flush=True)
+
         try:
-            report = judge_listings(db, profile, client, top=args.top,
-                                    rejudge=args.rejudge)
+            report = judge_listings(db, profile, client, top=top,
+                                    rejudge=args.rejudge,
+                                    on_result=progress)
+        except KeyboardInterrupt:
+            print("\nInterrupted — verdicts so far are saved; re-run to "
+                  "continue with what's left.")
+            return 0
         except OllamaError as e:
             print(f"Ollama error: {e}")
             return 1
@@ -513,6 +533,9 @@ def build_parser() -> argparse.ArgumentParser:
                              help="LLM second opinion on the top matches")
     p_judge.add_argument("--top", type=int, default=25,
                          help="how many of the best unreviewed listings to judge")
+    p_judge.add_argument("--all", action="store_true",
+                         help="judge every eligible inbox listing, not just "
+                              "the top N (best-scored first; resumable)")
     p_judge.add_argument("--rejudge", action="store_true",
                          help="re-judge listings that already have an LLM verdict")
     p_judge.add_argument("--model", default="",

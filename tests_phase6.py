@@ -109,6 +109,23 @@ def test_judge():
         report2 = judge_listings(db, PROFILE, FakeClient(verdicts=[]), top=5)
         assert report2.judged == 0 and report2.skipped_judged == 2
 
+        # top=None judges everything eligible, with progress callbacks
+        seen_progress = []
+        client_all = FakeClient(verdicts=[
+            {"fit_score": 0.5, "seniority_match": "match", "strengths": [],
+             "concerns": [], "rationale": "Meh."}] * 2)
+        report_all = judge_listings(
+            db, PROFILE, client_all, top=None, rejudge=True,
+            on_result=lambda new, old, l, done, total:
+                seen_progress.append((done, total)))
+        assert report_all.judged == 2
+        assert seen_progress == [(1, 2), (2, 2)]
+        # a small top still limits when --all isn't used
+        assert judge_listings(db, PROFILE, FakeClient(verdicts=[
+            {"fit_score": 0.5, "seniority_match": "match", "strengths": [],
+             "concerns": [], "rationale": "x"}]), top=1,
+            rejudge=True).judged == 1
+
         # …but --rejudge re-blends against the stored mechanical score
         client3 = FakeClient(verdicts=[
             {"fit_score": 0.5, "seniority_match": "match", "strengths": [],
