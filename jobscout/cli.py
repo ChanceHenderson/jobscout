@@ -5,8 +5,9 @@ Commands:
     jobscout companies add|import|list|disable   ATS crawl registry
     jobscout collect [--source a,b] [--limit N]  fetch listings
     jobscout score [--rescore] [--no-embed]      score fit against profile
+    jobscout serve [--port N] [--no-browser]     review dashboard (thumbs up/down)
     jobscout listings [--status new] [--limit N] quick view of stored jobs
-Later phases add: serve, learn.
+Later phases add: learn.
 """
 from __future__ import annotations
 
@@ -160,6 +161,13 @@ def cmd_score(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .dashboard import serve
+    with Database(args.db) as db:
+        serve(db, port=args.port, open_browser=not args.no_browser)
+        return 0
+
+
 def cmd_listings(args: argparse.Namespace) -> int:
     with Database(args.db) as db:
         rows = db.all_listings(status=args.status)[: args.limit]
@@ -218,6 +226,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--top", type=int, default=10,
                          help="how many top matches to print")
     p_score.set_defaults(func=cmd_score)
+
+    p_serve = sub.add_parser("serve", help="open the review dashboard")
+    p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--no-browser", action="store_true",
+                         help="don't auto-open the browser")
+    p_serve.set_defaults(func=cmd_serve)
 
     p_list = sub.add_parser("listings", help="quick view of stored listings")
     p_list.add_argument("--status", default=None,

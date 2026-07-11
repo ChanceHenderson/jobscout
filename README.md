@@ -11,7 +11,7 @@ off by default, and budget-capped.
 - [x] Phase 2 — source adapters (ATS crawlers, Adzuna, JobSpy: Indeed/Google/ZipRecruiter/LinkedIn-guest)
 - [x] Phase 3 — normalization (salary parsing, remote detection) + dedup
 - [x] Phase 4 — deterministic + embedding scoring
-- [ ] Phase 5 — review dashboard with thumbs up/down
+- [x] Phase 5 — review dashboard with thumbs up/down
 - [ ] Phase 6 — Ollama rubric scoring + feedback learning
 - [ ] Phase 7 — optional Claude escalation (flag-gated, budget-capped)
 
@@ -45,6 +45,7 @@ jobscout collect                          # run every source
 jobscout collect --source greenhouse,adzuna
 jobscout score                            # rank everything against your profile
 jobscout score --no-embed                 # skip the semantic component
+jobscout serve                            # review dashboard at localhost:8765
 jobscout listings --status new            # quick view, best score first
 ```
 The database is created as `./jobscout.db` (override with `--db path`).

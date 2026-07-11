@@ -95,7 +95,10 @@ CREATE TABLE IF NOT EXISTS runs (
 class Database:
     def __init__(self, path: Path | str = DEFAULT_DB):
         self.path = Path(path)
-        self.conn = sqlite3.connect(self.path)
+        # check_same_thread=False: the dashboard handles requests on its
+        # (single) server thread while the connection is made on the main
+        # thread; access is never concurrent.
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         self.conn.commit()
