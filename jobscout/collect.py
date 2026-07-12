@@ -70,10 +70,18 @@ class CollectReport:
         return "\n".join(lines)
 
 
+# max ATS boards to crawl per source per collect. With a large
+# discovered registry, boards are worked through incrementally
+# (never-crawled and high-yield first) instead of all at once — at
+# ~1 req/sec/vendor, an uncapped crawl of thousands would take hours.
+CRAWL_CAP_PER_SOURCE = 200
+
+
 def run_collect(db: Database, profile: Profile,
                 sources: list[str] | None = None,
                 max_results: int = 100,
-                refresh: bool = False) -> CollectReport:
+                refresh: bool = False,
+                crawl_cap: int = CRAWL_CAP_PER_SOURCE) -> CollectReport:
     query = SearchQuery.from_profile(profile, max_results=max_results)
     http = PoliteSession()  # shared so pacing applies across adapters
     report = CollectReport()
@@ -91,7 +99,8 @@ def run_collect(db: Database, profile: Profile,
         result = SourceResult(name)
         report.results.append(result)
 
-        companies = db.companies(ats=name) if name in ATS_SOURCES else ()
+        companies = (db.companies_for_crawl(name, crawl_cap)
+                     if name in ATS_SOURCES else ())
         if name in ATS_SOURCES and not companies:
             result.error = ("no companies registered — "
                             f"jobscout companies add {name} <slug>")

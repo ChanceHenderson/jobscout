@@ -554,6 +554,20 @@ class Database:
         except sqlite3.IntegrityError:
             return False
 
+    def companies_for_crawl(self, ats: str, limit: int) -> list[dict]:
+        """Which boards to crawl this cycle, prioritized so a huge
+        registry is worked through incrementally rather than all at once:
+        never-crawled boards first, then the most fruitful, then the
+        stalest zero-yield ones (periodically re-checked). limit<=0 means
+        no cap (crawl everything)."""
+        rows = [dict(r) for r in self.conn.execute(
+            "SELECT * FROM companies WHERE ats=? AND active=1 "
+            # never-crawled (last_yield=-1) sort first; then by yield desc;
+            # ties broken by oldest crawl so stale boards rotate back in
+            "ORDER BY (last_yield >= 0) ASC, last_yield DESC, "
+            "last_crawled ASC", (ats,))]
+        return rows if limit <= 0 else rows[:limit]
+
     def record_crawl_yield(self, ats: str, slug: str, yielded: int) -> None:
         """Note how many matching listings a board produced this crawl,
         so scheduling can prioritize fruitful boards later."""

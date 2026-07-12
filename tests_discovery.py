@@ -15,6 +15,34 @@ def _tmp_db():
     return path
 
 
+def test_crawl_scheduling():
+    """Incremental crawl order: never-crawled first, then most fruitful,
+    then stalest zero-yield; capped per cycle."""
+    path = _tmp_db()
+    with Database(path) as db:
+        for slug in ("fresh", "high", "low", "zero"):
+            db.add_company("greenhouse", slug)
+        db.record_crawl_yield("greenhouse", "high", 12)
+        db.record_crawl_yield("greenhouse", "low", 2)
+        db.record_crawl_yield("greenhouse", "zero", 0)
+        # 'fresh' left never-crawled (last_yield = -1)
+        order = [c["slug"] for c in
+                 db.companies_for_crawl("greenhouse", limit=0)]
+        assert order[0] == "fresh"          # never-crawled first
+        assert order.index("high") < order.index("low")   # yield desc
+        assert order[-1] == "zero"          # zero-yield last
+        # cap limits the batch, preserving priority
+        assert db.companies_for_crawl("greenhouse", limit=2) == order[:2] \
+            or [c["slug"] for c in db.companies_for_crawl("greenhouse", 2)] \
+            == order[:2]
+        # disabled boards are excluded
+        db.set_company_active("greenhouse", "high", False)
+        assert "high" not in [c["slug"] for c in
+                              db.companies_for_crawl("greenhouse", 0)]
+    os.unlink(path)
+    print("crawl scheduling OK")
+
+
 def test_slugs_in_text():
     blob = """
     https://boards.greenhouse.io/stripe/jobs/123
@@ -180,6 +208,7 @@ def test_crawl_yield_recording():
     print("crawl yield recording OK")
 
 
+test_crawl_scheduling()
 test_slugs_in_text()
 test_slug_variants()
 test_harvest_common_crawl()
