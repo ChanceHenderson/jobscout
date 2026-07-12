@@ -14,6 +14,10 @@ off by default, and budget-capped.
 - [x] Phase 5 — review dashboard with thumbs up/down
 - [x] Phase 6 — Ollama rubric scoring + feedback learning
 - [x] Phase 7 — application autofill: browser opens, form fills, you submit
+- [x] Search breadth — funnel diagnostics (`stats`), ATS slug dragnet
+  (Common Crawl + name probing), USAJobs + Hacker News adapters
+- [x] Apply robustness — duplicate-application guard, CAPTCHA detection,
+  failure diagnostics
 
 ## Install
 ```bash
@@ -40,8 +44,12 @@ jobscout profile edit        # edit raw JSON in $EDITOR
 jobscout companies add greenhouse stripe
 jobscout companies import companies.csv   # lines of: ats,slug[,name]
 jobscout companies discover               # harvest boards from stored URLs
+jobscout companies harvest                # Common Crawl slug dragnet (thousands)
+jobscout companies probe --seed           # validate known company names -> boards
+jobscout companies probe --known          # probe companies already seen in listings
 jobscout companies list
 
+jobscout stats                            # collection funnel: sources, drops, scores
 jobscout run                              # collect + score + judge + cull, one shot
 jobscout collect                          # run every source
 jobscout collect --source greenhouse,adzuna
@@ -153,17 +161,28 @@ refresh stored fields.
 
 ## Notes
 - Sources: ATS crawlers (Greenhouse, Lever, Ashby, SmartRecruiters),
-  remote boards (RemoteOK, WeWorkRemotely, Remotive), Adzuna API, and
-  JobSpy (Indeed, Google Jobs, ZipRecruiter, LinkedIn guest). JobSpy
-  sources are best-effort: each site is queried separately with pauses
-  between calls, and the first failure benches that site for the rest
-  of the run (repeat hits against a 403 make blocks worse, not better).
-  If a site stays hostile, drop it via `jobspy.sites` in secrets.json —
-  ZipRecruiter inventory largely reaches you through Adzuna anyway.
-- The ATS registry grows itself: any collected URL that reveals a
-  greenhouse/lever/ashby/smartrecruiters board auto-registers that
-  company; `jobscout companies discover` sweeps stored listings the
-  same way.
+  remote boards (RemoteOK, WeWorkRemotely, Remotive), USAJobs (federal,
+  needs a free key), Hacker News "Who's Hiring" (LLM-parsed), Adzuna
+  API, and JobSpy (Indeed, Google Jobs, ZipRecruiter, LinkedIn guest).
+  JobSpy sources are best-effort: each site is queried separately with
+  pauses between calls, and the first failure benches that site for the
+  rest of the run (repeat hits against a 403 make blocks worse, not
+  better). If a site stays hostile, drop it via `jobspy.sites` in
+  secrets.json — ZipRecruiter inventory largely reaches you through
+  Adzuna anyway.
+- The ATS registry grows itself several ways: any collected URL that
+  reveals a greenhouse/lever/ashby/smartrecruiters board auto-registers
+  that company (`companies discover` sweeps stored listings the same
+  way); `companies harvest` mines the free Common Crawl index for
+  thousands of board slugs; `companies probe --seed/--known/--file`
+  validates company-name lists against the public board APIs. A large
+  registry is crawled incrementally — never-crawled and highest-yield
+  boards first, capped per run — and dead boards auto-disable after
+  three failed fetches.
+- `jobscout stats` shows the collection funnel per source (fetched →
+  new → merged → filtered → seen), why listings were dropped, the score
+  distribution, and dragnet health — run it to see where volume is won
+  or lost.
 - ATS re-crawls notice postings that vanished from a company board and
   hide them as closed, so the inbox doesn't accumulate dead jobs.
 - Scoring includes a "history" component once at least 3 applied/
