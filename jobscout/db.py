@@ -126,6 +126,8 @@ CREATE TABLE IF NOT EXISTS runs (
     fetched INTEGER DEFAULT 0,
     inserted INTEGER DEFAULT 0,
     merged INTEGER DEFAULT 0,         -- folded into existing rows as dupes
+    filtered INTEGER DEFAULT 0,       -- dropped by hard filters
+    seen INTEGER DEFAULT 0,           -- skipped via the seen-URL cache
     errors TEXT DEFAULT ''
 );
 """
@@ -166,6 +168,12 @@ class Database:
         if "fail_count" not in co_cols:
             self.conn.execute(
                 "ALTER TABLE companies ADD COLUMN fail_count INTEGER DEFAULT 0")
+        run_cols = {r["name"] for r in
+                    self.conn.execute("PRAGMA table_info(runs)")}
+        for col in ("filtered", "seen"):
+            if col not in run_cols:
+                self.conn.execute(
+                    f"ALTER TABLE runs ADD COLUMN {col} INTEGER DEFAULT 0")
         # seen_urls backfill: DBs from before the cache existed know their
         # stored listings (and mirror URLs) so collect won't re-process them
         seen_empty = self.conn.execute(
@@ -584,11 +592,25 @@ class Database:
         return cur.lastrowid
 
     def finish_run(self, run_id: int, fetched: int, inserted: int,
-                   merged: int, errors: str = "") -> None:
+                   merged: int, errors: str = "", filtered: int = 0,
+                   seen: int = 0) -> None:
         self.conn.execute(
-            "UPDATE runs SET finished_at=?, fetched=?, inserted=?, merged=?, errors=? "
-            "WHERE id=?",
+            "UPDATE runs SET finished_at=?, fetched=?, inserted=?, merged=?, "
+            "filtered=?, seen=?, errors=? WHERE id=?",
             (datetime.now(timezone.utc).isoformat(), fetched, inserted,
-             merged, errors, run_id),
+             merged, filtered, seen, errors, run_id),
         )
         self.conn.commit()
+
+    def recent_runs(self, per_source: int = 1) -> list[dict]:
+        """Most recent run(s) per source, newest first."""
+        rows = [dict(r) for r in self.conn.execute(
+            "SELECT * FROM runs WHERE finished_at IS NOT NULL "
+            "ORDER BY id DESC")]
+        out, counts = [], {}
+        for r in rows:
+            n = counts.get(r["source"], 0)
+            if n < per_source:
+                out.append(r)
+                counts[r["source"]] = n + 1
+        return out

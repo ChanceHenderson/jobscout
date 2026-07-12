@@ -145,7 +145,8 @@ def run_collect(db: Database, profile: Profile,
             result.error = f"{type(e).__name__}: {e}"
             traceback.print_exc()
         db.finish_run(run_id, result.fetched, result.inserted,
-                      result.merged, result.error)
+                      result.merged, result.error,
+                      filtered=result.filtered, seen=result.seen)
     return report
 
 

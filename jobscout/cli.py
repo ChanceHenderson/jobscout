@@ -377,6 +377,13 @@ def cmd_relabel(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_stats(args: argparse.Namespace) -> int:
+    from .stats import build_report
+    with Database(args.db) as db:
+        print(build_report(db))
+        return 0
+
+
 def cmd_purge(args: argparse.Namespace) -> int:
     """Re-apply current requirements to everything sitting in the inbox —
     catches listings collected before a filter existed. Re-normalizes each
@@ -792,6 +799,10 @@ def build_parser() -> argparse.ArgumentParser:
                            help="skip visiting listing pages; stored data "
                                 "and the onsite assumption only")
     p_relabel.set_defaults(func=cmd_relabel)
+
+    p_stats = sub.add_parser(
+        "stats", help="collection funnel: sources, drops, scores, dragnet")
+    p_stats.set_defaults(func=cmd_stats)
 
     p_purge = sub.add_parser(
         "purge", help="re-apply current requirements to the inbox")
