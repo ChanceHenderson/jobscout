@@ -121,6 +121,8 @@ APPLICANT_QUESTIONS = [
     ("pronouns", "Pronouns (e.g. he/him)", ""),
     ("email", "Email for applications", ""),
     ("phone", "Phone number", ""),
+    ("phone_country_code", "Phone country code (as forms list it)",
+     "United States (+1)"),
     ("street", "Street address", ""),
     ("city", "City", ""),
     ("state", "State/province", ""),

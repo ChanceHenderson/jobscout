@@ -127,6 +127,20 @@ def test_cover_letter_plumbing():
     p = Profile(name="Chance", narrative="data engineer")
     text = draft_cover_letter(FakeLLM(), p, L())
     assert text.startswith("Dear Acme team,")
+
+    # handwritten template: minimal-edit instructions + the template and
+    # the posting's requirements are all in the prompt
+    class TemplateLLM:
+        def chat_json(self, prompt, schema, temperature=0.2):
+            assert "SMALLEST possible edits" in prompt
+            assert "My hand-written letter body." in prompt
+            assert "not read as auto-generated" in prompt
+            assert "mind its stated requirements" in prompt
+            return {"text": "My hand-written letter body, now for Acme."}
+
+    text = draft_cover_letter(TemplateLLM(), p, L(),
+                              template="My hand-written letter body.")
+    assert "now for Acme" in text
     print("cover letter plumbing OK")
 
 

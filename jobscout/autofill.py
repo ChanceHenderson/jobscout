@@ -82,10 +82,11 @@ def application_mode(url: str) -> str:
 @dataclass
 class FormField:
     label: str
-    kind: str                    # text | textarea | select | radio | checkbox | file
+    kind: str    # text | textarea | select | combobox | radio | checkbox | file
     options: list[str] = field(default_factory=list)
     handle: object = None        # playwright element/group handle(s)
     frame: object = None
+    role: str = ""               # file inputs only: resume | cover | ""
 
 
 @dataclass
@@ -204,6 +205,8 @@ _MATCHERS: list[tuple[re.Pattern, str]] = [
      "salary_expectation"),
     (re.compile(r"notice period|when (can|could) you start|start date|"
                 r"\bavailability\b", re.I), "notice_period"),
+    # before phone/country: "Phone Country Code" contains both words
+    (re.compile(r"country code|dial(ing)? code", re.I), "phone_country_code"),
     (re.compile(r"\bfirst\s*name\b", re.I), "first_name"),
     (re.compile(r"\blast\s*name\b|surname|family name", re.I), "last_name"),
     (re.compile(r"\bpreferred\s*name\b", re.I), "preferred_name"),
@@ -237,8 +240,16 @@ _MOTIVATION_RE = re.compile(
 _CONSENT_RE = re.compile(
     r"i (agree|consent|acknowledge|certify|confirm)|privacy (policy|notice)|"
     r"terms (of|and)|gdpr", re.I)
+# conditional follow-ups ("If so, please specify …"): blank when the
+# controlling answer is negative, flagged when it's affirmative
+_FOLLOWUP_RE = re.compile(
+    r"\bif (so|yes|applicable)\b|please specify|specify the (type|kind)|"
+    r"please (describe|explain|elaborate)|provide details", re.I)
 
 _YES_RE = re.compile(r"^\s*(y(es)?|true|1)\s*$", re.I)
+_NO_RE = re.compile(r"^\s*(n(o)?|false|0)\s*$", re.I)
+# keys whose stored answer is a bare y/n
+_BOOLEAN_KEYS = {"work_authorized", "requires_sponsorship", "hispanic"}
 
 
 def applicant_value(key: str, profile: Profile) -> str:
@@ -261,10 +272,33 @@ def applicant_value(key: str, profile: Profile) -> str:
         return profile.experiences[0].title
     if key == "salary_expectation" and profile.min_salary:
         return f"{profile.min_salary:,} {profile.salary_currency}"
+    if key == "phone_country_code":
+        # derivable from the country answer; profiles predating this
+        # question shouldn't leave the code unselected
+        country = a.get("country", "United States").strip()
+        if country.lower() in ("united states", "usa", "us", "u.s.", ""):
+            return "United States (+1)"
+        return country
     return ""
 
 
-def classify_field(f: FormField, profile: Profile) -> tuple[str, str, str]:
+def _salary_answer(profile: Profile, listing: Optional[Listing]) -> str:
+    """The user's floor — raised to the job's own stated minimum when
+    that's higher (asking below the posted range reads as underselling)."""
+    stored = profile.applicant.get("salary_expectation", "").strip()
+    digits = re.sub(r"[^\d]", "", stored)
+    base = int(digits) if digits else (profile.min_salary or 0)
+    if listing is not None and listing.salary_min \
+            and listing.salary_min > base:
+        base = listing.salary_min
+    if not base:
+        return stored
+    return f"{base:,} {profile.salary_currency}"
+
+
+def classify_field(f: FormField, profile: Profile,
+                   listing: Optional[Listing] = None
+                   ) -> tuple[str, str, str]:
     """→ (action, value, detail). action: fill | needs_you | skip | llm."""
     label = f.label.strip()
     if not label:
@@ -273,6 +307,14 @@ def classify_field(f: FormField, profile: Profile) -> tuple[str, str, str]:
         return "needs_you", "", "consent/checkbox — always yours to tick"
     if f.kind == "file":
         return "fill", "__resume__", ""
+    if _FOLLOWUP_RE.search(label):
+        # "If so, please specify …" — controlled by an earlier answer
+        for pattern, key in _MATCHERS:
+            if pattern.search(label):
+                if _NO_RE.match(applicant_value(key, profile)):
+                    return "skip", "", "conditional follow-up — not applicable"
+                break
+        return "needs_you", "", "conditional follow-up question"
     if _LONGFORM_RE.search(label):
         return "needs_you", "", "long-form question about your experience"
     if _MOTIVATION_RE.search(label):
@@ -281,8 +323,17 @@ def classify_field(f: FormField, profile: Profile) -> tuple[str, str, str]:
             ("needs_you", "", "motivation question (auto_motivation is off)")
     for pattern, key in _MATCHERS:
         if pattern.search(label):
-            value = applicant_value(key, profile)
+            if key == "salary_expectation":
+                value = _salary_answer(profile, listing)
+            else:
+                value = applicant_value(key, profile)
             if value:
+                # a bare y/n typed into a text box looks broken — expand it
+                if f.kind in ("text", "textarea") and key in _BOOLEAN_KEYS:
+                    if _YES_RE.match(value):
+                        value = "Yes"
+                    elif _NO_RE.match(value):
+                        value = "No"
                 return "fill", value, key
             return "needs_you", "", f"no profile answer for '{key}' — " \
                                     "re-run: jobscout profile interview"
@@ -364,17 +415,41 @@ invent information."""
 
 
 def draft_cover_letter(client: OllamaClient, profile: Profile,
-                       listing: Listing) -> str:
+                       listing: Listing, template: str = "") -> str:
     """A full letter (plain text) for forms with a cover-letter slot.
-    Grounded in the profile only; always saved for review, never sent
-    anywhere by itself."""
-    exp = "; ".join(f"{e.title} at {e.company} ({e.summary})"
-                    for e in profile.experiences[:4])
-    prompt = f"""Write a concise cover letter (230-320 words, plain text,
-no addresses/date header, start with "Dear {listing.company} team," and
-end with the candidate's name: {profile.name}). Specific to the role,
-professional but not stiff, grounded ONLY in the background below —
-never invent projects, employers, or numbers.
+    When the user keeps a handwritten template
+    (cover_letters/template.txt), adaptation is MINIMAL — their voice
+    survives, only company/role references and a sentence or two about
+    the job's stated requirements change. Always saved for review."""
+    if template:
+        prompt = f"""Below is a job candidate's own handwritten cover
+letter template — their authentic voice. Adapt it for one specific
+application with the SMALLEST possible edits:
+- update company/role references to: {listing.title} at {listing.company}
+- adjust or add AT MOST 1-2 sentences so the letter speaks to the
+  requirements actually stated in the posting below
+- preserve the candidate's wording, tone, structure, and quirks
+  everywhere else; the result must not read as auto-generated
+- never invent skills, projects, or facts not in the template
+
+TEMPLATE:
+{template}
+
+Posting (mind its stated requirements): {listing.title} at
+{listing.company}
+{listing.description[:2500]}"""
+    else:
+        exp = "; ".join(f"{e.title} at {e.company} ({e.summary})"
+                        for e in profile.experiences[:4])
+        prompt = f"""Write a concise cover letter (230-320 words, plain
+text, no addresses/date header, start with \
+"Dear {listing.company} team," and end with the candidate's name: \
+{profile.name}). Anchor the
+body to the SPECIFIC requirements and responsibilities stated in the
+posting — mirror the strongest matches from the candidate's background
+to them, rather than writing a generic introduction. Professional but
+not stiff, grounded ONLY in the background below — never invent
+projects, employers, or numbers.
 
 Candidate narrative: {profile.narrative}
 Experience: {exp}
@@ -459,7 +534,9 @@ class FormFiller:
             try:
                 els = frame.query_selector_all(
                     "input:not([type=hidden]):not([type=submit])"
-                    ":not([type=button]), textarea, select")
+                    ":not([type=button]), textarea, select, "
+                    "[role=combobox]:not(input):not(select), "
+                    "[aria-haspopup=listbox]:not(input):not(select)")
             except Exception:  # noqa: BLE001 — cross-origin frame etc.
                 continue
             radios: dict[str, FormField] = {}
@@ -470,6 +547,15 @@ class FormFiller:
                     tag = el.evaluate("e => e.tagName.toLowerCase()")
                     itype = (el.get_attribute("type") or "").lower()
                     label = self._label_for(frame, el)
+                    # JS dropdowns (Greenhouse/react-select): an input or
+                    # div with role=combobox — options appear on click
+                    if tag != "select" and (
+                            (el.get_attribute("role") or "") == "combobox"
+                            or (el.get_attribute("aria-haspopup") or "")
+                            == "listbox"):
+                        fields.append(FormField(label, "combobox", [],
+                                                el, frame))
+                        continue
                     if tag == "select":
                         options = [o.strip() for o in el.evaluate(
                             "e => [...e.options].map(o => o.textContent)")
@@ -531,8 +617,26 @@ class FormFiller:
 
     # -- filling --
 
+    @staticmethod
+    def _assign_file_roles(fields: list[FormField]) -> None:
+        """Each file input gets exactly one role. Labels decide first;
+        unlabeled inputs fall back to document order (resume slot comes
+        before cover letter on every major ATS). The resume must never
+        land in a cover-letter slot."""
+        files = [f for f in fields if f.kind == "file"]
+        for f in files:
+            if re.search(r"cover\s*letter", f.label, re.I):
+                f.role = "cover"
+            elif re.search(r"resume|curriculum|\bcv\b", f.label, re.I):
+                f.role = "resume"
+        unassigned = [f for f in files if not f.role]
+        if not any(f.role == "resume" for f in files) and unassigned:
+            unassigned.pop(0).role = "resume"
+        if not any(f.role == "cover" for f in files) and unassigned:
+            unassigned.pop(0).role = "cover"
+
     def _fill_one(self, f: FormField, report: ApplyReport) -> None:
-        action, value, detail = classify_field(f, self.profile)
+        action, value, detail = classify_field(f, self.profile, self.listing)
 
         if action == "llm":
             if self.llm is None:
@@ -581,8 +685,7 @@ class FormFiller:
         # action == fill
         try:
             if f.kind == "file":
-                is_cover = bool(re.search(r"cover\s*letter", f.label, re.I))
-                if is_cover:
+                if f.role == "cover":
                     if self.cover_file is None:
                         report.fields.append(FieldReport(
                             f.label, "needs_you", "no cover letter drafted"))
@@ -591,6 +694,11 @@ class FormFiller:
                     report.fields.append(FieldReport(
                         f.label, "filled",
                         f"{self.cover_file.name} — REVIEW IT"))
+                    return
+                if f.role != "resume":
+                    report.fields.append(FieldReport(
+                        f.label or "file upload", "needs_you",
+                        "extra file slot — attach manually if needed"))
                     return
                 f.handle.set_input_files(str(self.resume_file))
                 report.fields.append(FieldReport(
@@ -603,6 +711,23 @@ class FormFiller:
                         f.label, "needs_you", f"no option matched '{value}'"))
                     return
                 f.handle.select_option(label=opt)
+                report.fields.append(FieldReport(f.label, "filled", opt))
+            elif f.kind == "combobox":
+                # JS dropdown: open it, read the rendered options, click
+                # the match; Escape and flag when nothing matches
+                f.handle.click()
+                f.frame.wait_for_timeout(700)
+                opt_els = f.frame.query_selector_all('[role="option"]')
+                texts = [(o.inner_text() or "").strip() for o in opt_els]
+                opt = best_option([t for t in texts if t], value)
+                if opt is None:
+                    f.frame.page.keyboard.press("Escape")
+                    report.fields.append(FieldReport(
+                        f.label, "needs_you",
+                        f"no dropdown option matched '{value}'"))
+                    return
+                opt_els[texts.index(opt)].click()
+                f.frame.wait_for_timeout(200)
                 report.fields.append(FieldReport(f.label, "filled", opt))
             elif f.kind == "radio":
                 opt = best_option(f.options, value)
@@ -625,8 +750,12 @@ class FormFiller:
                              mode=application_mode(self.listing.url),
                              resume_used=self.resume_file.name)
         with self._pw() as p:
-            browser = p.chromium.launch(headless=self.headless)
-            page = browser.new_page()
+            # no_viewport: the page tracks the real window size, so the
+            # user can resize/maximize while reviewing
+            browser = p.chromium.launch(headless=self.headless,
+                                        args=["--start-maximized"])
+            context = browser.new_context(no_viewport=True)
+            page = context.new_page()
             try:
                 page.goto(self.listing.url, wait_until="domcontentloaded",
                           timeout=45000)
@@ -656,6 +785,7 @@ class FormFiller:
                         report.fields.append(FieldReport(
                             "form", "needs_you", "no fillable form found "
                             "on the page"))
+                    self._assign_file_roles(fields)
                     for f in fields:
                         self._fill_one(f, report)
             except Exception as e:  # noqa: BLE001

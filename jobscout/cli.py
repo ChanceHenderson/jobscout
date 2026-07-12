@@ -527,9 +527,16 @@ def cmd_apply(args: argparse.Namespace) -> int:
             "auto_cover_letter", "y").lower().startswith("y")
         if llm and auto_cover:
             from .autofill import draft_cover_letter
-            print("Drafting cover letter (local LLM)…")
+            template_path = Path("cover_letters") / "template.txt"
+            template = template_path.read_text(encoding="utf-8") \
+                if template_path.exists() else ""
+            print("Drafting cover letter (local LLM"
+                  + (", adapting your template minimally)…" if template
+                     else ")… tip: put your own letter in "
+                          "cover_letters/template.txt to keep your voice"))
             try:
-                cover_text = draft_cover_letter(llm, profile, listing)
+                cover_text = draft_cover_letter(llm, profile, listing,
+                                                template=template)
             except Exception:  # noqa: BLE001 — letters are never critical
                 cover_text = ""
             if cover_text:

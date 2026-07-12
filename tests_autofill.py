@@ -101,6 +101,25 @@ def test_classify_field():
     assert a == "needs_you" and "consent" in d
     # unknown → llm
     assert C("Favorite programming paradigm?")[0] == "llm"
+    # salary floor rises to the job's stated minimum, never falls
+    from jobscout.autofill import classify_field as cf
+    high = L(salary_min=180000)
+    a, v, k = cf(FormField("Salary expectations", "text"), PROFILE, high)
+    assert v == "180,000 USD"
+    low = L(salary_min=90000)
+    a, v, k = cf(FormField("Salary expectations", "text"), PROFILE, low)
+    assert v == "150,000 USD"
+    # conditional follow-ups: blank when the controlling answer is No
+    a, _, d = C("If so, please specify the type of sponsorship needed")
+    assert a == "skip" and "not applicable" in d
+    # …flagged when the answer is Yes
+    needs_visa = Profile(applicant={"requires_sponsorship": "y"})
+    a, _, _ = cf(FormField("If so, please specify the type of sponsorship "
+                           "needed", "text"), needs_visa)
+    assert a == "needs_you"
+    # y/n never lands verbatim in a text box
+    a, v, _ = C("Are you legally authorized to work in the United States?")
+    assert v == "Yes"
     # missing data → needs_you with pointer
     no_phone = Profile(applicant={"email": "e@x.com"})
     a, _, d = classify_field(FormField("Phone", "text"), no_phone)
@@ -127,8 +146,14 @@ FORM_HTML = """<!doctype html><html><body><form>
   <label for="fn">First Name</label><input id="fn" type="text">
   <label for="ln">Last Name</label><input id="ln" type="text">
   <label for="em">Email Address</label><input id="em" type="email">
+  <label for="pcc">Phone Country Code</label>
+  <select id="pcc"><option>Please select</option>
+    <option>Canada (+1)</option><option>United States (+1)</option>
+    <option>Germany (+49)</option></select>
   <label for="ph">Phone</label><input id="ph" type="tel">
   <label for="li">LinkedIn URL</label><input id="li" type="text">
+  <label for="sal">What are your salary expectations?</label>
+  <input id="sal" type="text">
   <label for="vet">Veteran Status</label>
   <select id="vet"><option>Please select</option>
     <option>I am not a protected veteran</option>
@@ -137,14 +162,35 @@ FORM_HTML = """<!doctype html><html><body><form>
   <fieldset><legend>Will you require visa sponsorship?</legend>
     <label><input type="radio" name="spon" value="1">Yes</label>
     <label><input type="radio" name="spon" value="0">No</label></fieldset>
+  <label for="ghspon">Will you now or in the future require sponsorship to
+    work in the US? (incl. but not limited to, H1-B, OPT, O-1, etc)</label>
+  <input id="ghspon" role="combobox" aria-expanded="false" readonly>
+  <div id="ghlist" hidden></div>
+  <label for="spontype">If so, please specify the type of sponsorship
+    needed</label><input id="spontype" type="text">
   <label for="mot">Why do you want to work at Acme?</label>
   <textarea id="mot"></textarea>
   <label for="beh">Describe a time you resolved a production incident</label>
   <textarea id="beh"></textarea>
   <label for="fav">Favorite text editor?</label><input id="fav" type="text">
   <label for="cv">Resume/CV</label><input id="cv" type="file">
+  <label for="cl">Cover Letter</label><input id="cl" type="file">
   <label><input id="agree" type="checkbox">I agree to the privacy policy</label>
-</form></body></html>"""
+</form>
+<script>
+  const inp = document.getElementById('ghspon');
+  const list = document.getElementById('ghlist');
+  inp.addEventListener('click', () => {
+    list.hidden = false;
+    list.innerHTML = '<div role="option">Yes</div><div role="option">No</div>';
+    for (const o of list.querySelectorAll('[role=option]')) {
+      o.addEventListener('click', () => {
+        inp.value = o.textContent; list.hidden = true;
+      });
+    }
+  });
+</script>
+</body></html>"""
 
 
 class FakeLLM:
@@ -168,10 +214,14 @@ def test_form_filler_end_to_end():
     form_path.write_text(FORM_HTML, encoding="utf-8")
     resume = tmp / "resume.pdf"
     resume.write_bytes(b"%PDF-1.4 fake")
+    cover = tmp / "letter.txt"
+    cover.write_text("Dear Acme team, ...", encoding="utf-8")
 
-    listing = L(url=form_path.as_uri())
+    # job posts a range starting above the profile minimum
+    listing = L(url=form_path.as_uri(), salary_min=170000, salary_max=200000)
     filler = FormFiller(PROFILE, listing, resume, llm=FakeLLM(),
-                        headless=True)
+                        headless=True, cover_file=cover,
+                        cover_text="Dear Acme team, ...")
     report = filler.run(keep_open=False)
     assert not report.error, report.error
     by_label = {f.label: f for f in report.fields}
@@ -179,18 +229,36 @@ def test_form_filler_end_to_end():
     assert by_label["First Name"].action == "filled"
     assert by_label["First Name"].detail == "Chance"
     assert by_label["Email Address"].detail == "chance@example.com"
-    assert by_label["Veteran Status"].action == "filled"
+    # country code goes to the code select, phone stays a phone number
+    pcc = by_label["Phone Country Code"]
+    assert pcc.action == "filled" and pcc.detail == "United States (+1)"
+    assert by_label["Phone"].detail == "555-0100"
+    # salary floor raised to the job's stated minimum
+    sal = by_label["What are your salary expectations?"]
+    assert sal.action == "filled" and sal.detail == "170,000 USD"
     assert by_label["Veteran Status"].detail == "I am not a protected veteran"
     spon = by_label["Will you require visa sponsorship?"]
     assert spon.action == "filled" and spon.detail == "No"
+    # the Greenhouse-style JS combobox gets opened and clicked
+    gh = next(f for lbl, f in by_label.items()
+              if lbl.startswith("Will you now or in the future"))
+    assert gh.action == "filled" and gh.detail == "No"
+    # conditional follow-up stays blank when the answer was No
+    spontype = next(f for lbl, f in by_label.items()
+                    if lbl.startswith("If so, please specify"))
+    assert spontype.action == "skipped"
+    assert "not applicable" in spontype.detail
     mot = by_label["Why do you want to work at Acme?"]
     assert mot.action == "filled" and "REVIEW" in mot.detail
     beh = by_label["Describe a time you resolved a production incident"]
     assert beh.action == "needs_you"
     fav = by_label["Favorite text editor?"]
     assert fav.action == "needs_you"
+    # each file slot gets its own document: resume never doubles as cover
     cv = by_label["Resume/CV"]
     assert cv.action == "filled" and cv.detail == "resume.pdf"
+    cl = by_label["Cover Letter"]
+    assert cl.action == "filled" and "letter.txt" in cl.detail
     agree = by_label["I agree to the privacy policy"]
     assert agree.action == "needs_you" and "consent" in agree.detail
     # exactly the right attention list
