@@ -114,6 +114,10 @@ stored); contract/temp/freelance roles are dropped unless the profile
 allows them; and with `max_age_days` set, postings older than the
 window are dropped (Adzuna and JobSpy are additionally told to filter
 server-side) and stored listings expire from the inbox as they age.
+With a US location preference on the profile, listings whose location
+shows positive foreign evidence (country names, foreign tech-hub
+cities, EMEA/APAC/LATAM regions) are dropped outright; "Worldwide",
+US-marked, and unrecognized locations stay.
 Arrangement detection checks source metadata, tags, the description,
 and the location; anything still silent is **assumed onsite** (tagged
 `assumed-onsite`) — so remote-only profiles drop it. `jobscout relabel`

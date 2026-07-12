@@ -170,6 +170,50 @@ def test_alt_urls_key_dedupe():
     print("alt_urls key dedupe OK")
 
 
+def test_location_scope():
+    from jobscout.normalize import location_scope
+    # US evidence
+    assert location_scope("Remote - US") == "us"
+    assert location_scope("USA Only") == "us"
+    assert location_scope("Chicago, IL") == "us"
+    assert location_scope("Nichols Hills, Oklahoma County") == "us"
+    assert location_scope("Austin, Texas") == "us"
+    # workable-from-anywhere
+    assert location_scope("Worldwide") == "global"
+    assert location_scope("Americas, Europe, Asia, Oceania") == "global"
+    # foreign
+    assert location_scope("Bengaluru") == "foreign"
+    assert location_scope("Canada") == "foreign"
+    assert location_scope("Dublin") == "foreign"
+    assert location_scope("LATAM, Europe, Central America") == "foreign"
+    assert location_scope("Germany") == "foreign"
+    # mixed: US wins ('US, Canada' is workable)
+    assert location_scope("US, Canada") == "us"
+    # ambiguity never marks foreign
+    assert location_scope("") == "unknown"
+    assert location_scope("Main Street HQ") == "unknown"
+    # 'de' as a lowercase word isn't Delaware; ', DE' postal is
+    assert location_scope("Rio de Janeiro") == "unknown"  # not in city list
+    assert location_scope("Wilmington, DE") == "us"
+
+    # hard filter wiring: US-only profile drops foreign listings
+    us_profile = Profile(locations=["US"])
+    assert hard_filter_reason(
+        L(arrangement="remote", location="Bengaluru"),
+        us_profile).startswith("outside the US")
+    assert hard_filter_reason(
+        L(arrangement="remote", location="Remote - US"), us_profile) == ""
+    assert hard_filter_reason(
+        L(arrangement="remote", location="Worldwide"), us_profile) == ""
+    assert hard_filter_reason(
+        L(arrangement="remote", location=""), us_profile) == ""
+    # profile without a US preference doesn't filter by country
+    assert hard_filter_reason(
+        L(arrangement="remote", location="Berlin"),
+        Profile(locations=["Berlin"])) == ""
+    print("location_scope OK")
+
+
 def test_posting_age():
     from datetime import datetime, timezone
     now = datetime(2026, 7, 11, 12, 0, tzinfo=timezone.utc)
@@ -403,6 +447,7 @@ test_is_contract()
 test_hard_filter_reason()
 test_canonical_url_key()
 test_alt_urls_key_dedupe()
+test_location_scope()
 test_posting_age()
 test_normalize_listing_fills_salary()
 test_is_duplicate()

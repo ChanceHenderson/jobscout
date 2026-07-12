@@ -194,6 +194,74 @@ def posting_age_days(posted_at: str,
     return (now - dt).total_seconds() / 86400
 
 
+# ---------- location scope (US vs foreign) ----------
+
+_US_MARKERS = re.compile(
+    r"\b(usa?|u\.s\.a?\.?|united states|american?\b.{0,3}only)\b", re.I)
+# ", XX" postal style is a strong US-state signal (uppercase only — 'de'
+# as a word could be German)
+_US_STATE_POSTAL = re.compile(r",\s*(A[LKZR]|C[AOT]|D[EC]|FL|GA|HI|I[DLNA]|"
+                              r"K[SY]|LA|M[EDAINSOT]|N[EVHJMYCD]|O[HKR]|PA|"
+                              r"RI|S[CD]|T[NX]|UT|V[TA]|W[AVIY])\b")
+_US_STATE_NAMES = re.compile(
+    r"\b(alabama|alaska|arizona|arkansas|california|colorado|connecticut|"
+    r"delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|kansas|"
+    r"kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|"
+    r"mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|"
+    r"new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|"
+    r"pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|"
+    r"utah|vermont|virginia|washington|west virginia|wisconsin|wyoming|"
+    r"district of columbia|county)\b", re.I)
+_GLOBAL_MARKERS = re.compile(
+    r"\b(worldwide|anywhere|global|north america|americas)\b", re.I)
+_FOREIGN_MARKERS = re.compile(
+    r"\b(canada|mexico|brazil|argentina|colombia|chile|peru|uruguay|"
+    r"united kingdom|uk|england|scotland|ireland|france|germany|spain|"
+    r"portugal|italy|netherlands|belgium|switzerland|austria|poland|"
+    r"czechia|czech republic|hungary|romania|bulgaria|greece|croatia|"
+    r"serbia|ukraine|estonia|latvia|lithuania|sweden|norway|denmark|"
+    r"finland|iceland|israel|turkey|india|pakistan|bangladesh|sri lanka|"
+    r"china|japan|korea|taiwan|hong kong|singapore|malaysia|indonesia|"
+    r"thailand|vietnam|philippines|australia|new zealand|south africa|"
+    r"nigeria|kenya|egypt|ghana|emea|apac|latam|europe|asia|africa|"
+    r"oceania|central america|south america|"
+    r"bengaluru|bangalore|hyderabad|pune|chennai|mumbai|delhi|noida|"
+    r"gurgaon|gurugram|kolkata|dublin|london|manchester|edinburgh|toronto|"
+    r"vancouver|montreal|ottawa|calgary|berlin|munich|hamburg|amsterdam|"
+    r"paris|madrid|barcelona|lisbon|warsaw|krakow|prague|budapest|"
+    r"bucharest|zurich|stockholm|copenhagen|oslo|helsinki|tel aviv|"
+    r"s[aã]o paulo|belo horizonte|campinas|florian[oó]polis|curitiba|"
+    r"mexico city|guadalajara|monterrey|montevideo|buenos aires|bogot[aá]|"
+    r"santiago|lima|tokyo|osaka|seoul|taipei|shanghai|beijing|shenzhen|"
+    r"jakarta|kuala lumpur|bangkok|hanoi|manila|sydney|melbourne|brisbane|"
+    r"perth|auckland|wellington|cairo|lagos|nairobi|cape town|johannesburg)"
+    r"\b", re.I)
+
+
+def location_scope(location: str) -> str:
+    """'us' | 'global' (workable from the US) | 'foreign' | 'unknown'.
+    US evidence wins over foreign mentions ('US, Canada' is workable);
+    only positive foreign evidence marks a listing foreign — an
+    unrecognized bare city name must not hide a US job."""
+    loc = (location or "").strip()
+    if not loc:
+        return "unknown"
+    if _US_MARKERS.search(loc) or _US_STATE_POSTAL.search(loc) \
+            or _US_STATE_NAMES.search(loc):
+        return "us"
+    if _GLOBAL_MARKERS.search(loc):
+        return "global"
+    if _FOREIGN_MARKERS.search(loc):
+        return "foreign"
+    return "unknown"
+
+
+def _wants_us_only(profile: Profile) -> bool:
+    return any(l.lower().strip() in
+               ("us", "usa", "u.s.", "u.s.a.", "united states")
+               for l in profile.locations)
+
+
 # ---------- hard filters ----------
 
 _CONTRACT_TAG = re.compile(
@@ -233,6 +301,9 @@ def hard_filter_reason(listing: Listing, profile: Profile) -> str:
         return f"{listing.arrangement}, not {'/'.join(profile.arrangements)}"
     if profile.exclude_contract and is_contract(listing):
         return "contract/temp role"
+    if _wants_us_only(profile) \
+            and location_scope(listing.location) == "foreign":
+        return f"outside the US ({listing.location[:40]})"
     if profile.max_age_days:
         age = posting_age_days(listing.posted_at or "")
         if age is not None and age > profile.max_age_days:
