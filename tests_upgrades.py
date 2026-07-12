@@ -367,18 +367,15 @@ def test_purge():
     assert main(["--db", path, "purge"]) == 0
     with Database(path) as db:
         assert db.get_listing(a).status == "hidden"
+        # b violates twice (contract text + assumed onsite); either reason
+        # hides it — arrangement is checked first
         assert db.get_listing(b).status == "hidden"
-        assert "contract" in db.get_listing(b).rationale
-        assert db.get_listing(c).status == "new"      # unknown survives
-        assert db.get_listing(d).status == "new"
-        assert db.get_listing(e).status == "interested"
-
-    # strict mode: unknown-arrangement listings go too
-    assert main(["--db", path, "purge", "--strict"]) == 0
-    with Database(path) as db:
+        # assume-onsite rule: no arrangement evidence → onsite → purged
         assert db.get_listing(c).status == "hidden"
-        assert "strict" in db.get_listing(c).rationale
+        assert "onsite" in db.get_listing(c).rationale
+        assert "assumed-onsite" in db.get_listing(c).tags
         assert db.get_listing(d).status == "new"      # confirmed remote stays
+        assert db.get_listing(e).status == "interested"
     os.unlink(path)
     print("purge OK")
 

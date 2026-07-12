@@ -15,6 +15,7 @@ from .base import SearchQuery, SourceAdapter, detect_arrangement, strip_html
 
 SEARCH_URL = "https://api.adzuna.com/v1/api/jobs/{country}/search/{page}"
 PAGE_SIZE = 50
+MAX_PAGES = 20   # hard stop; pagination must always terminate
 
 
 class AdzunaAdapter(SourceAdapter):
@@ -38,7 +39,8 @@ class AdzunaAdapter(SourceAdapter):
         for term in query.terms or [""]:
             page = 1
             fetched_for_term = 0
-            while fetched_for_term < query.max_results:
+            while fetched_for_term < query.max_results and page <= MAX_PAGES:
+                new_this_page = 0
                 params = {
                     "app_id": self.app_id,
                     "app_key": self.app_key,
@@ -68,6 +70,11 @@ class AdzunaAdapter(SourceAdapter):
                     for key in ("contract_type", "contract_time"):
                         if job.get(key):
                             tags.append(job[key].replace("_", "-"))
+                    # Adzuna often *estimates* pay and marks it — surface
+                    # that so a precise-looking figure isn't trusted
+                    if str(job.get("salary_is_predicted", "0")) == "1" \
+                            and job.get("salary_min"):
+                        tags.append("salary-estimated")
                     tags = [t for t in tags if t]
                     out.append(Listing(
                         company=(job.get("company") or {}).get("display_name", ""),
@@ -83,7 +90,11 @@ class AdzunaAdapter(SourceAdapter):
                         tags=tags,
                     ))
                     fetched_for_term += 1
+                    new_this_page += 1
                     if fetched_for_term >= query.max_results:
                         break
+                if new_this_page == 0:
+                    break  # page was all repeats — overlapping pages would
+                           # otherwise loop forever
                 page += 1
         return out

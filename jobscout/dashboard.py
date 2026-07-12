@@ -21,6 +21,7 @@ from .db import Database
 from .models import Listing
 
 DEFAULT_PORT = 8765
+PAGE_SIZE = 30
 
 TABS = {
     "inbox": ("Inbox", ("new", "presented")),
@@ -33,7 +34,21 @@ TABS = {
 
 _STYLE = """
 :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-body { margin: 0 auto; max-width: 60rem; padding: 1rem; }
+body { margin: 0 auto; max-width: 74rem; padding: 1rem; }
+.controls { display: flex; gap: .5rem; flex-wrap: wrap; margin: 0 0 1rem;
+            align-items: center; }
+.controls input[type=search] { flex: 1; min-width: 14rem; padding: .4rem .6rem;
+            border: 1px solid #8884; border-radius: .4rem;
+            background: transparent; color: inherit; }
+.controls select { padding: .35rem .4rem; border: 1px solid #8884;
+            border-radius: .4rem; background: transparent; color: inherit; }
+.pager { display: flex; gap: 1rem; justify-content: center; margin: 1rem 0;
+         align-items: center; }
+.breakdown { font-size: .8rem; opacity: .75; font-variant-numeric:
+             tabular-nums; margin: .2rem 0; }
+.desc-preview { font-size: .9rem; margin: .4rem 0; opacity: .9;
+                line-height: 1.35; }
+.comp-est { font-style: italic; opacity: .85; }
 h1 { font-size: 1.2rem; } h1 small { font-weight: normal; opacity: .6; }
 nav { display: flex; gap: .4rem; margin-bottom: 1rem; flex-wrap: wrap; }
 nav a { padding: .3rem .8rem; border-radius: 1rem; text-decoration: none;
@@ -114,13 +129,28 @@ async function applyTo(id) {
 
 
 def _fmt_comp(l: Listing) -> str:
+    est = "salary-estimated" in l.tags
     if l.salary_min and l.salary_max:
-        return (f"{l.salary_currency} {l.salary_min:,} – {l.salary_max:,}")
-    if l.salary_max or l.salary_min:
-        return f"{l.salary_currency} {(l.salary_max or l.salary_min):,}"
-    if l.salary_raw:
-        return l.salary_raw
-    return "comp not listed"
+        s = f"{l.salary_currency} {l.salary_min:,} – {l.salary_max:,}"
+    elif l.salary_max or l.salary_min:
+        s = f"{l.salary_currency} {(l.salary_max or l.salary_min):,}"
+    elif l.salary_raw:
+        s = l.salary_raw
+    else:
+        return "comp not listed"
+    return f"~{s} (estimated)" if est else s
+
+
+_BREAKDOWN_LABELS = {"title": "title", "semantic": "sem", "history": "hist",
+                     "skills": "skills", "salary": "sal",
+                     "arrangement": "arr", "location": "loc",
+                     "keywords": "kw", "llm": "llm", "mech": "mech"}
+
+
+def _fmt_breakdown(bd: dict) -> str:
+    parts = [f"{_BREAKDOWN_LABELS.get(k, k)} {v:.2f}"
+             for k, v in bd.items() if k in _BREAKDOWN_LABELS]
+    return " · ".join(parts)
 
 
 def _render_card(l: Listing, app_note: str = "") -> str:
@@ -128,7 +158,14 @@ def _render_card(l: Listing, app_note: str = "") -> str:
     score = f"{l.score:.2f}" if l.score is not None else "—"
     score_cls = "hi" if (l.score or 0) >= 0.7 else ("lo" if (l.score or 0) < 0.4 else "")
     desc = e(l.description or "(no description)")
-    first_line = e((l.description or "").strip().split("\n")[0][:140]) or "description"
+    # decision-relevant facts without clicking: a real preview block plus
+    # the score breakdown; <details> still holds the full text
+    preview = e(" ".join((l.description or "").split())[:420])
+    if len(l.description or "") > 420:
+        preview += "…"
+    breakdown = ""
+    if l.score_breakdown:
+        breakdown = f'<div class="breakdown">{e(_fmt_breakdown(l.score_breakdown))}</div>'
     alts = ""
     if l.alt_urls:
         links = " · ".join(f'<a href="{e(u)}" target="_blank">mirror {i+1}</a>'
@@ -176,11 +213,13 @@ def _render_card(l: Listing, app_note: str = "") -> str:
   </div>
   <div class="meta">{e(l.location or "location unknown")} · {e(_fmt_comp(l))}
     · via {e(l.source)}{" · posted " + e(l.posted_at[:10]) if l.posted_at else ""}</div>
+  {breakdown}
   {pills}
   {rationale}
   {note_html}
   {verdict}
-  <details><summary>{first_line}…</summary><pre>{desc}</pre></details>
+  <div class="desc-preview">{preview}</div>
+  <details><summary>full description</summary><pre>{desc}</pre></details>
   <div class="actions">
     <a href="{e(l.url)}" target="_blank"><button>View posting ↗</button></a>
     <input id="reason-{l.listing_id}" placeholder="reason (optional — the learner reads it)">
@@ -194,11 +233,36 @@ def _render_card(l: Listing, app_note: str = "") -> str:
 </div>"""
 
 
-def _render_page(db: Database, tab: str) -> str:
+def _apply_filters(rows: list[Listing], params: dict) -> list[Listing]:
+    q = (params.get("q") or "").lower().strip()
+    if q:
+        rows = [l for l in rows
+                if q in l.company.lower() or q in l.title.lower()
+                or q in l.description.lower()
+                or any(q in t.lower() for t in l.tags)]
+    arr = params.get("arr") or ""
+    if arr:
+        rows = [l for l in rows if l.arrangement == arr]
+    src = params.get("src") or ""
+    if src:
+        rows = [l for l in rows if l.source == src
+                or l.source.startswith(src + ":")]
+    try:
+        min_score = float(params.get("min_score") or 0)
+    except ValueError:
+        min_score = 0.0
+    if min_score > 0:
+        rows = [l for l in rows if (l.score or 0) >= min_score]
+    return rows
+
+
+def _render_page(db: Database, params: dict) -> str:
+    tab = params.get("show") or "inbox"
     tab = tab if tab in TABS else "inbox"
     statuses = TABS[tab][1]
     all_rows = db.all_listings()
-    rows = [l for l in all_rows if l.status in statuses]
+    tab_rows = [l for l in all_rows if l.status in statuses]
+    rows = _apply_filters(tab_rows, params)
 
     counts = {key: sum(1 for l in all_rows if l.status in stats)
               for key, (_, stats) in TABS.items()}
@@ -207,26 +271,81 @@ def _render_page(db: Database, tab: str) -> str:
         f'{label} ({counts[key]})</a>'
         for key, (label, _) in TABS.items())
 
+    # controls: search + filters, preserved across tab clicks via GET
+    e = html.escape
+    sources = sorted({l.source.split(":")[0] for l in tab_rows})
+    src_opts = "".join(
+        f'<option value="{e(s)}" '
+        f'{"selected" if params.get("src") == s else ""}>{e(s)}</option>'
+        for s in sources)
+    arr_opts = "".join(
+        f'<option value="{a}" '
+        f'{"selected" if params.get("arr") == a else ""}>{a}</option>'
+        for a in ("remote", "hybrid", "onsite", "unknown"))
+    score_opts = "".join(
+        f'<option value="{v}" '
+        f'{"selected" if params.get("min_score") == v else ""}>&ge; {v}</option>'
+        for v in ("0.5", "0.6", "0.7", "0.8"))
+    controls = f"""
+<form class="controls" method="get" action="/">
+  <input type="hidden" name="show" value="{tab}">
+  <input type="search" name="q" placeholder="search company, title, text, tags…"
+         value="{e(params.get('q') or '')}">
+  <select name="arr"><option value="">any arrangement</option>{arr_opts}</select>
+  <select name="src"><option value="">any source</option>{src_opts}</select>
+  <select name="min_score"><option value="">any score</option>{score_opts}</select>
+  <button type="submit">Filter</button>
+  <a href="/?show={tab}"><button type="button">Clear</button></a>
+</form>"""
+
+    # pagination
+    try:
+        page_no = max(1, int(params.get("page") or 1))
+    except ValueError:
+        page_no = 1
+    pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page_no = min(page_no, pages)
+    start = (page_no - 1) * PAGE_SIZE
+    page_rows = rows[start:start + PAGE_SIZE]
+
+    def _link(n: int, text: str) -> str:
+        keep = {k: v for k, v in params.items() if v and k != "page"}
+        keep["show"], keep["page"] = tab, str(n)
+        qs = "&".join(f"{k}={html.escape(str(v))}" for k, v in keep.items())
+        return f'<a href="/?{qs}">{text}</a>'
+
+    pager = ""
+    if pages > 1:
+        prev_link = _link(page_no - 1, "&larr; prev") if page_no > 1 else ""
+        next_link = _link(page_no + 1, "next &rarr;") if page_no < pages else ""
+        pager = (f'<div class="pager">{prev_link}'
+                 f'<span>page {page_no} / {pages}</span>{next_link}</div>')
+
     notes: dict[int, str] = {}
     if tab == "submitted":
         notes = {a["listing_id"]: a["notes"] or ""
                  for a in db.applications()}
     cards = "\n".join(_render_card(l, notes.get(l.listing_id, ""))
-                      for l in rows) if rows else \
+                      for l in page_rows) if page_rows else \
         '<div class="empty">Nothing here. Run <code>jobscout collect</code>' \
         ' and <code>jobscout score</code>.</div>'
 
-    # everything the inbox has shown is no longer "new"
+    # everything the inbox page has shown is no longer "new"
     if tab == "inbox":
-        for l in rows:
+        for l in page_rows:
             if l.status == "new":
                 db.set_status(l.listing_id, "presented")
 
+    filtered_note = f" · {len(rows)} match filters" \
+        if len(rows) != len(tab_rows) else ""
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <title>JobScout</title><style>{_STYLE}</style></head><body>
-<h1>JobScout <small>{len(rows)} listings · best fit first</small></h1>
+<h1>JobScout <small>{len(tab_rows)} listings{filtered_note} · best fit
+first</small></h1>
 <nav>{nav}</nav>
+{controls}
 {cards}
+{pager}
 <script>{_SCRIPT}</script>
 </body></html>"""
 
@@ -263,8 +382,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         if url.path == "/":
-            tab = parse_qs(url.query).get("show", ["inbox"])[0]
-            self._send(200, _render_page(self.server.db, tab))
+            params = {k: v[0] for k, v in parse_qs(url.query).items()}
+            self._send(200, _render_page(self.server.db, params))
         elif url.path == "/api/listings":
             status = parse_qs(url.query).get("status", [None])[0]
             rows = self.server.db.all_listings(status=status)

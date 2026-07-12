@@ -88,6 +88,15 @@ def test_judge():
         # unscored listing wasn't judged at all
         assert len(client.prompts) == 2
 
+        # auto-cull: mid landed at 0.55*0.60 + 0.45*0.2 = 0.42 < 0.50
+        assert report.culled == 1
+        mid_row = db.get_listing(ids["mid"])
+        assert mid_row.status == "rejected"
+        assert mid_row.rationale.startswith("auto-culled")
+        assert "Scope reads junior" in mid_row.rationale  # verdict retained
+        # dealbreaker-capped listing untouched (never judged, never culled)
+        assert db.get_listing(ids["deal"]).status == "new"
+
         best = db.get_listing(ids["best"])
         expected = round(0.55 * 0.80 + JUDGE_BLEND * 1.0, 4)
         assert best.score == expected
@@ -99,15 +108,14 @@ def test_judge():
 
         mid = db.get_listing(ids["mid"])
         assert mid.score == round(0.55 * 0.60 + JUDGE_BLEND * 0.2, 4)
-        assert mid.rationale == "Scope reads junior."
         assert mid.pros == ["known company"]
         # seniority mismatch lands at the top of the cons
         assert mid.cons == ["seniority: below the candidate's level",
                             "junior scope", "salary risk"]
 
-        # second run skips already-judged listings…
+        # second run skips already-judged listings (mid was culled away)
         report2 = judge_listings(db, PROFILE, FakeClient(verdicts=[]), top=5)
-        assert report2.judged == 0 and report2.skipped_judged == 2
+        assert report2.judged == 0 and report2.skipped_judged == 1
 
         # top=None judges everything eligible, with progress callbacks
         seen_progress = []
@@ -118,8 +126,8 @@ def test_judge():
             db, PROFILE, client_all, top=None, rejudge=True,
             on_result=lambda new, old, l, done, total:
                 seen_progress.append((done, total)))
-        assert report_all.judged == 2
-        assert seen_progress == [(1, 2), (2, 2)]
+        assert report_all.judged == 1        # only 'best' is still inbox
+        assert seen_progress == [(1, 1)]
         # a small top still limits when --all isn't used
         assert judge_listings(db, PROFILE, FakeClient(verdicts=[
             {"fit_score": 0.5, "seniority_match": "match", "strengths": [],

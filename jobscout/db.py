@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS companies (
     slug TEXT NOT NULL,               -- board identifier used in the ATS URL
     name TEXT DEFAULT '',
     active INTEGER DEFAULT 1,         -- 0 = skip when crawling
+    fail_count INTEGER DEFAULT 0,     -- consecutive failed board fetches
     added_at TEXT NOT NULL,
     UNIQUE(ats, slug)
 );
@@ -149,6 +150,11 @@ class Database:
             if col not in cols:
                 self.conn.execute(
                     f"ALTER TABLE listings ADD COLUMN {col} {decl}")
+        co_cols = {r["name"] for r in
+                   self.conn.execute("PRAGMA table_info(companies)")}
+        if "fail_count" not in co_cols:
+            self.conn.execute(
+                "ALTER TABLE companies ADD COLUMN fail_count INTEGER DEFAULT 0")
         # seen_urls backfill: DBs from before the cache existed know their
         # stored listings (and mirror URLs) so collect won't re-process them
         seen_empty = self.conn.execute(
@@ -498,6 +504,31 @@ class Database:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY ats, slug"
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def record_board_result(self, ats: str, slug: str, ok: bool,
+                            disable_after: int = 3) -> bool:
+        """Track consecutive board-fetch failures; auto-disable dead or
+        misdiscovered boards. Returns True if this call disabled it."""
+        if ok:
+            self.conn.execute(
+                "UPDATE companies SET fail_count=0 WHERE ats=? AND slug=?",
+                (ats, slug))
+            self.conn.commit()
+            return False
+        self.conn.execute(
+            "UPDATE companies SET fail_count = fail_count + 1 "
+            "WHERE ats=? AND slug=?", (ats, slug))
+        row = self.conn.execute(
+            "SELECT fail_count FROM companies WHERE ats=? AND slug=?",
+            (ats, slug)).fetchone()
+        if row and row["fail_count"] >= disable_after:
+            self.conn.execute(
+                "UPDATE companies SET active=0 WHERE ats=? AND slug=?",
+                (ats, slug))
+            self.conn.commit()
+            return True
+        self.conn.commit()
+        return False
 
     def set_company_active(self, ats: str, slug: str, active: bool) -> bool:
         cur = self.conn.execute(

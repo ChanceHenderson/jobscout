@@ -99,12 +99,21 @@ def parse_salary(text: str) -> tuple[int | None, int | None, str, str]:
 _STRONG_REMOTE = re.compile(
     r"\b(fully remote|100% remote|remote.first|remote only|"
     r"work from anywhere)\b", re.I)
+# phrases where "remote" describes coworkers/culture, not this job
+_REMOTE_NOISE = re.compile(
+    r"remote (team(s|mates)?|colleagues|coworkers|employees|workers|"
+    r"culture|collaboration|offices)", re.I)
+_LOOSE_HYBRID = re.compile(r"\bhybrid\b", re.I)
+_LOOSE_ONSITE = re.compile(r"\b(on.?site|in.?office|in.?person)\b", re.I)
+_LOOSE_REMOTE = re.compile(r"\b(remote|work from home|wfh)\b", re.I)
 
 
 def refine_arrangement(listing: Listing) -> str:
-    """Fill in arrangement from tags and the description when the source
-    metadata didn't say. Strong phrases only — 'collaborate with remote
-    teams' must not flip an onsite job."""
+    """Fill in arrangement from tags, description, and location when the
+    source metadata didn't say. Detection is generous because anything
+    still unknown afterwards gets ASSUMED ONSITE (user's rule) and
+    hidden by a remote-only profile — a false 'remote' surfaces for the
+    user to reject, a false 'onsite' hides a good job forever."""
     if listing.arrangement != "unknown":
         return listing.arrangement
     for tag in listing.tags:
@@ -117,7 +126,23 @@ def refine_arrangement(listing: Listing) -> str:
     detected = detect_arrangement(listing.location)
     if detected != "unknown":
         return detected
+    # looser description scan, explicit modes first
+    if _LOOSE_HYBRID.search(desc):
+        return "hybrid"
+    if _LOOSE_ONSITE.search(desc):
+        return "onsite"
+    if _LOOSE_REMOTE.search(_REMOTE_NOISE.sub("", desc)):
+        return "remote"
     return "unknown"
+
+
+def assume_onsite(listing: Listing) -> None:
+    """No indication anywhere → the user's rule says treat it as onsite.
+    Tagged so the dashboard shows the label is an assumption."""
+    if listing.arrangement == "unknown":
+        listing.arrangement = "onsite"
+        if "assumed-onsite" not in listing.tags:
+            listing.tags.append("assumed-onsite")
 
 
 # ---------- URL identity ----------
@@ -224,13 +249,22 @@ def normalize_listing(listing: Listing) -> Listing:
     listing.company = listing.company.strip()
     listing.title = listing.title.strip()
     listing.location = listing.location.strip()
-    if listing.salary_min is None and listing.salary_max is None:
-        text = listing.salary_raw or listing.description
+    # aggregator-*estimated* figures (Adzuna's predictions) yield to a
+    # range the posting text actually states; stated adapter values are
+    # never second-guessed
+    estimated = "salary-estimated" in listing.tags
+    if (listing.salary_min is None and listing.salary_max is None) \
+            or estimated:
+        text = listing.description if estimated \
+            else (listing.salary_raw or listing.description)
         lo, hi, cur, snippet = parse_salary(text)
         if lo or hi:
             listing.salary_min, listing.salary_max = lo, hi
             listing.salary_currency = cur
-            if not listing.salary_raw:
+            if estimated or not listing.salary_raw:
                 listing.salary_raw = snippet
+            if estimated:
+                listing.tags.remove("salary-estimated")
     listing.arrangement = refine_arrangement(listing)
+    assume_onsite(listing)
     return listing

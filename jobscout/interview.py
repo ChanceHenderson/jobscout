@@ -150,6 +150,9 @@ APPLICANT_QUESTIONS = [
     ("auto_motivation",
      "Auto-draft 'why do you want to work here?' answers with the local "
      "LLM (always flagged for your review)? y/n", "n"),
+    ("auto_cover_letter",
+     "Auto-draft a cover letter file per application (saved to "
+     "cover_letters/ for review)? y/n", "y"),
 ]
 
 

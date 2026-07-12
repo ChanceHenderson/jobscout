@@ -19,6 +19,7 @@ from .llm import OllamaClient
 from .models import Listing, Profile
 
 JUDGE_BLEND = 0.45  # final = 0.55*mechanical + 0.45*llm
+CULL_THRESHOLD = 0.50  # judged listings below this are auto-rejected
 
 JUDGE_SCHEMA = {
     "type": "object",
@@ -97,12 +98,16 @@ class JudgeReport:
     judged: int = 0
     skipped_judged: int = 0
     skipped_dealbreaker: int = 0
+    culled: int = 0
     results: list[tuple[float, float, Listing]] = field(default_factory=list)
 
     def summary(self) -> str:
         lines = [f"Judged {self.judged} listings "
                  f"({self.skipped_judged} already judged, "
                  f"{self.skipped_dealbreaker} dealbreakers skipped)."]
+        if self.culled:
+            lines.append(f"Auto-culled {self.culled} judged listings under "
+                         f"{CULL_THRESHOLD:.2f} -> Rejected tab.")
         # ASCII only: Windows consoles often run cp1252 and choke on arrows
         for new, old, l in self.results:
             direction = "+" if new > old else ("-" if new < old else "=")
@@ -111,13 +116,33 @@ class JudgeReport:
         return "\n".join(lines)
 
 
+def cull_low_scores(db: Database,
+                    statuses: tuple[str, ...] = ("new", "presented"),
+                    threshold: float = CULL_THRESHOLD) -> int:
+    """Judged inbox listings below the threshold move to Rejected: the
+    user has said a sub-0.50 combined verdict means 'not for me'. Rows
+    stay in the DB (dedup still works); no feedback row is written —
+    the learner trains only on human verdicts."""
+    culled = 0
+    for l in db.all_listings():
+        if (l.status in statuses and l.score is not None
+                and "llm" in l.score_breakdown and l.score < threshold):
+            db.update_score(l.listing_id, l.score, l.score_breakdown,
+                            f"auto-culled (< {threshold:.2f}): {l.rationale}")
+            db.set_status(l.listing_id, "rejected")
+            culled += 1
+    return culled
+
+
 def judge_listings(db: Database, profile: Profile, client: OllamaClient,
                    top: int | None = 25, rejudge: bool = False,
                    statuses: tuple[str, ...] = ("new", "presented"),
-                   on_result=None) -> JudgeReport:
+                   on_result=None, cull: bool = True) -> JudgeReport:
     """top=None judges everything eligible. Best-mechanical-score first,
     each verdict committed as it lands — an interrupted run keeps its
-    progress and the next run resumes with what's still unjudged."""
+    progress and the next run resumes with what's still unjudged. With
+    cull (default), judged listings under CULL_THRESHOLD are auto-
+    rejected afterwards — including ones judged in earlier runs."""
     report = JudgeReport()
     candidates = [l for l in db.all_listings()
                   if l.status in statuses and l.score is not None]
@@ -157,5 +182,7 @@ def judge_listings(db: Database, profile: Profile, client: OllamaClient,
         if on_result is not None:
             on_result(new_score, l.score, l, report.judged, len(picked))
 
+    if cull:
+        report.culled = cull_low_scores(db, statuses)
     report.results.sort(key=lambda r: r[0], reverse=True)
     return report

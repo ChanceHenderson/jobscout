@@ -132,6 +132,15 @@ def run_collect(db: Database, profile: Profile,
                     result.refreshed += 1
             if name in ATS_SOURCES:
                 result.closed = _sweep_closed(db, adapter, name, companies)
+                # board health: a slug missing from board_urls means its
+                # fetch failed (404/dead); three strikes disables it
+                for co in companies:
+                    disabled = db.record_board_result(
+                        name, co["slug"], co["slug"] in adapter.board_urls)
+                    if disabled:
+                        print(f"  note: {name}:{co['slug']} failed 3 "
+                              "collects in a row - disabled "
+                              "(jobscout companies enable to revive)")
         except Exception as e:  # noqa: BLE001 — one source must not kill the run
             result.error = f"{type(e).__name__}: {e}"
             traceback.print_exc()

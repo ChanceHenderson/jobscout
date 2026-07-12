@@ -135,6 +135,56 @@ class ApplyReport:
         return s
 
 
+# ---------- arrangement pills on listing pages ----------
+
+_PILL_TEXT_RE = re.compile(
+    r"^(fully\s+)?(100%\s+)?(remote|hybrid|on.?site|in.?office|in.?person|"
+    r"work from home|wfh)(\s+(only|position|role|work|eligible|friendly))?$",
+    re.I)
+
+_PILL_JS = """() => {
+  const out = [];
+  for (const el of document.querySelectorAll(
+       'span, li, a, div, button, p, dd, em, strong')) {
+    if (el.childElementCount > 0) continue;
+    const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (t && t.length <= 32) out.push(t);
+  }
+  return out;
+}"""
+
+
+def scan_pages_for_arrangement(urls_by_id: dict[int, str],
+                               on_each=None) -> dict[int, str]:
+    """Visit each listing page headlessly (following aggregator redirects
+    to the real posting, e.g. Adzuna -> Dice) and read arrangement from
+    short pill/chip texts — 'Remote', 'Hybrid', 'On-Site' badges. Only
+    pill-shaped exact texts count; prose is NOT scanned here, stored
+    descriptions already were. Failures return no verdict."""
+    from playwright.sync_api import sync_playwright  # noqa: PLC0415
+    from .sources.base import detect_arrangement  # noqa: PLC0415
+    results: dict[int, str] = {}
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        for lid, url in urls_by_id.items():
+            found = "unknown"
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(2000)
+                texts = page.evaluate(_PILL_JS)
+                pills = [t for t in texts if _PILL_TEXT_RE.match(t)]
+                if pills:
+                    found = detect_arrangement(" ".join(pills))
+            except Exception:  # noqa: BLE001 — blocked/timeout: no verdict
+                pass
+            results[lid] = found
+            if on_each is not None:
+                on_each(lid, url, found)
+        browser.close()
+    return results
+
+
 # ---------- deterministic label matching ----------
 
 # label regex → applicant key. ORDER MATTERS: question-style matchers run
@@ -313,6 +363,27 @@ invent information."""
     return action, value
 
 
+def draft_cover_letter(client: OllamaClient, profile: Profile,
+                       listing: Listing) -> str:
+    """A full letter (plain text) for forms with a cover-letter slot.
+    Grounded in the profile only; always saved for review, never sent
+    anywhere by itself."""
+    exp = "; ".join(f"{e.title} at {e.company} ({e.summary})"
+                    for e in profile.experiences[:4])
+    prompt = f"""Write a concise cover letter (230-320 words, plain text,
+no addresses/date header, start with "Dear {listing.company} team," and
+end with the candidate's name: {profile.name}). Specific to the role,
+professional but not stiff, grounded ONLY in the background below —
+never invent projects, employers, or numbers.
+
+Candidate narrative: {profile.narrative}
+Experience: {exp}
+Role: {listing.title} at {listing.company}
+Posting excerpt: {listing.description[:2500]}"""
+    out = client.chat_json(prompt, MOTIVATION_SCHEMA, temperature=0.5)
+    return out.get("text", "").strip()
+
+
 def draft_motivation(client: OllamaClient, profile: Profile,
                      listing: Listing) -> str:
     prompt = f"""Draft a short answer (120-170 words, first person, plain
@@ -336,7 +407,9 @@ class FormFiller:
 
     def __init__(self, profile: Profile, listing: Listing,
                  resume_file: Path, llm: Optional[OllamaClient] = None,
-                 headless: bool = False):
+                 headless: bool = False,
+                 cover_file: Optional[Path] = None,
+                 cover_text: str = ""):
         from playwright.sync_api import sync_playwright  # noqa: PLC0415
         self._pw = sync_playwright
         self.profile = profile
@@ -344,6 +417,8 @@ class FormFiller:
         self.resume_file = resume_file
         self.llm = llm
         self.headless = headless
+        self.cover_file = cover_file
+        self.cover_text = cover_text
 
     # -- field discovery --
 
@@ -478,11 +553,14 @@ class FormFiller:
                 return
 
         if action == "motivation":
-            try:
-                text = draft_motivation(self.llm, self.profile, self.listing) \
-                    if self.llm else ""
-            except OllamaError:
-                text = ""
+            text = self.cover_text  # reuse the drafted letter when we have one
+            if not text:
+                try:
+                    text = draft_motivation(
+                        self.llm, self.profile, self.listing) \
+                        if self.llm else ""
+                except OllamaError:
+                    text = ""
             if text:
                 f.handle.fill(text)
                 report.fields.append(FieldReport(
@@ -503,6 +581,17 @@ class FormFiller:
         # action == fill
         try:
             if f.kind == "file":
+                is_cover = bool(re.search(r"cover\s*letter", f.label, re.I))
+                if is_cover:
+                    if self.cover_file is None:
+                        report.fields.append(FieldReport(
+                            f.label, "needs_you", "no cover letter drafted"))
+                        return
+                    f.handle.set_input_files(str(self.cover_file))
+                    report.fields.append(FieldReport(
+                        f.label, "filled",
+                        f"{self.cover_file.name} — REVIEW IT"))
+                    return
                 f.handle.set_input_files(str(self.resume_file))
                 report.fields.append(FieldReport(
                     f.label or "resume", "filled",

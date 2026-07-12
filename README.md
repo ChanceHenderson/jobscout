@@ -42,6 +42,7 @@ jobscout companies import companies.csv   # lines of: ats,slug[,name]
 jobscout companies discover               # harvest boards from stored URLs
 jobscout companies list
 
+jobscout run                              # collect + score + judge + cull, one shot
 jobscout collect                          # run every source
 jobscout collect --source greenhouse,adzuna
 jobscout score                            # rank everything against your profile
@@ -50,8 +51,10 @@ jobscout serve                            # review dashboard at localhost:8765
 jobscout judge                            # local-LLM second opinion, top 25
 jobscout judge --all                      # judge the whole inbox (resumable)
 jobscout judge --new                      # post-collect: score + judge what's new
+jobscout profile expand                   # LLM-suggested extra search terms
 jobscout learn                            # fold your thumbs/reasons into the profile
 jobscout purge [--strict]                 # cull inbox by current rules
+jobscout relabel                          # fix unknown arrangements (page pills too)
 jobscout listings --status new            # quick view, best score first
 
 # application tracking (also feeds the learner with hand-picked positives)
@@ -111,9 +114,12 @@ stored); contract/temp/freelance roles are dropped unless the profile
 allows them; and with `max_age_days` set, postings older than the
 window are dropped (Adzuna and JobSpy are additionally told to filter
 server-side) and stored listings expire from the inbox as they age.
-Listings whose arrangement or posting date is genuinely unknown are
-kept — absence of evidence isn't a violation, and the LLM judge reads
-the full description.
+Arrangement detection checks source metadata, tags, the description,
+and the location; anything still silent is **assumed onsite** (tagged
+`assumed-onsite`) — so remote-only profiles drop it. `jobscout relabel`
+re-runs detection over old unknowns, including a headless visit to each
+listing page to read its Remote/Hybrid/On-Site pills. Unknown posting
+dates are still kept — a missing date isn't staleness.
 
 ### Seen-URL cache
 Every URL that gets processed (stored, merged, or filtered) is recorded

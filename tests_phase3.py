@@ -78,6 +78,24 @@ def test_refine_arrangement():
     assert refine_arrangement(l4) == "remote"
     l5 = L(arrangement="unknown", tags=["Hybrid"])
     assert refine_arrangement(l5) == "hybrid"
+    # looser description scan: plain statements count now
+    assert refine_arrangement(L(arrangement="unknown",
+        description=DESC + " This position is remote.")) == "remote"
+    assert refine_arrangement(L(arrangement="unknown",
+        description=DESC + " This is a hybrid role.")) == "hybrid"
+    assert refine_arrangement(L(arrangement="unknown",
+        description=DESC + " On-site in our Austin office.")) == "onsite"
+
+    # the assume-onsite rule: silence means onsite, and it's marked
+    from jobscout.normalize import assume_onsite
+    silent = L(arrangement="unknown")
+    normalize_listing(silent)
+    assert silent.arrangement == "onsite"
+    assert "assumed-onsite" in silent.tags
+    stated = L(arrangement="remote")
+    assume_onsite(stated)
+    assert stated.arrangement == "remote"
+    assert "assumed-onsite" not in stated.tags
     print("refine_arrangement OK")
 
 
@@ -187,6 +205,23 @@ def test_normalize_listing_fills_salary():
            description="range $150,000 - $180,000")
     normalize_listing(l2)
     assert l2.salary_min == 100000
+
+    # …but an aggregator ESTIMATE yields to a range stated in the text
+    est = L(salary_min=161356, salary_max=161356,
+            tags=["salary-estimated"],
+            description=DESC + " The base salary range is "
+                               "$150,000 - $180,000 plus equity.")
+    normalize_listing(est)
+    assert est.salary_min == 150000 and est.salary_max == 180000
+    assert "salary-estimated" not in est.tags       # now a stated range
+    assert "$150,000" in est.salary_raw             # provenance kept
+
+    # estimate stays (and stays marked) when the text is silent
+    est2 = L(salary_min=161356, salary_max=161356,
+             tags=["salary-estimated"])
+    normalize_listing(est2)
+    assert est2.salary_min == 161356
+    assert "salary-estimated" in est2.tags
     print("normalize_listing OK")
 
 

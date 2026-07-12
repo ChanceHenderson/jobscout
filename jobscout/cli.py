@@ -1,7 +1,8 @@
 """JobScout command-line interface.
 
 Commands:
-    jobscout profile interview|show|edit     manage your profile
+    jobscout run                                 collect + score + judge + cull
+    jobscout profile interview|applicant|expand|show|edit
     jobscout companies add|import|list|disable   ATS crawl registry
     jobscout collect [--source a,b] [--limit N]  fetch listings
     jobscout score [--rescore] [--no-embed]      score fit against profile
@@ -33,6 +34,58 @@ def cmd_profile(args: argparse.Namespace) -> int:
             profile = run_interview(db.load_profile())
             db.save_profile(profile)
             print(summarize(profile))
+            return 0
+
+        if args.action == "expand":
+            from .llm import OllamaClient, OllamaError
+            profile = db.load_profile()
+            if profile is None:
+                print("No profile yet — run: jobscout profile interview")
+                return 1
+            client = OllamaClient()
+            if not client.available():
+                print("Ollama isn't reachable — expansion needs the LLM.")
+                return 1
+            titles = list(dict.fromkeys(
+                l.title for l in db.all_listings()
+                if l.status in ("applied", "submitted", "interested")))[:40]
+            schema = {"type": "object", "properties": {
+                "terms": {"type": "array", "items": {"type": "string"},
+                          "maxItems": 8}}, "required": ["terms"]}
+            prompt = (
+                "A job seeker searches boards with these terms: "
+                f"{profile.search_terms}.\n"
+                f"Their target titles: {profile.target_titles}.\n"
+                f"Narrative: {profile.narrative}\n"
+                f"Titles of jobs they hand-picked and applied to:\n"
+                + "\n".join(f"- {t}" for t in titles) +
+                "\nSuggest up to 8 ADDITIONAL search terms (lowercase job "
+                "titles/phrases likely used in postings) that would surface "
+                "more jobs like the hand-picked ones. No duplicates of the "
+                "existing terms, no overly generic terms like 'engineer'.")
+            try:
+                out = client.chat_json(prompt, schema)
+            except OllamaError as e:
+                print(f"Ollama error: {e}")
+                return 1
+            existing = {t.lower() for t in profile.search_terms}
+            fresh = [t.strip().lower() for t in out.get("terms", [])
+                     if t.strip() and t.strip().lower() not in existing]
+            if not fresh:
+                print("No new suggestions.")
+                return 0
+            accepted = []
+            print("Suggested additional search terms (y to add):")
+            for term in fresh:
+                if input(f"  + '{term}'? y/n [n]: ").strip().lower() \
+                        .startswith("y"):
+                    accepted.append(term)
+            if accepted:
+                profile.search_terms.extend(accepted)
+                db.save_profile(profile)
+                print(f"Added {len(accepted)} terms; next collect uses them.")
+            else:
+                print("Nothing added.")
             return 0
 
         if args.action == "applicant":
@@ -158,6 +211,138 @@ def cmd_collect(args: argparse.Namespace) -> int:
         report = run_collect(db, profile, sources, max_results=args.limit,
                              refresh=args.refresh)
         print(report.summary())
+        return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """The whole daily pipeline in one command: collect from every
+    source, score what's new (stale sweep included), judge what's
+    unjudged, auto-cull the low scores. Ollama being offline degrades
+    to collect+score rather than failing."""
+    from .collect import run_collect
+    from .judge import cull_low_scores, judge_listings
+    from .llm import OllamaClient
+    from .scoring import Embedder, score_listings
+    with Database(args.db) as db:
+        profile = db.load_profile()
+        if profile is None:
+            print("No profile yet — run: jobscout profile interview")
+            return 1
+        sources = [s.strip() for s in args.source.split(",")] \
+            if args.source else None
+
+        print("=== collect ===")
+        report = run_collect(db, profile, sources, max_results=args.limit)
+        print(report.summary())
+
+        print("\n=== score ===")
+        embedder = None
+        try:
+            embedder = Embedder(db)
+        except ImportError:
+            pass
+        s_report = score_listings(db, profile, embedder=embedder)
+        print(f"Scored {s_report.scored} listings; "
+              f"{s_report.dealbreakers} dealbreakers; "
+              f"{s_report.filtered} hard-filtered.")
+
+        print("\n=== judge ===")
+        client = OllamaClient()
+        if not client.available():
+            print("Ollama offline — skipping the judge (mechanical scores "
+                  "only). Culling previously judged low scores anyway.")
+            culled = cull_low_scores(db)
+            if culled:
+                print(f"Auto-culled {culled}.")
+        else:
+            def progress(new, old, l, done, total):
+                direction = "+" if new > old else ("-" if new < old else "=")
+                print(f"  [{done}/{total}] {old:.2f} -> {new:.2f} "
+                      f"{direction}  {l.company} - {l.title}"[:100],
+                      flush=True)
+            j_report = judge_listings(db, profile, client, top=None,
+                                      on_result=progress)
+            print(j_report.summary())
+
+        inbox = sum(1 for l in db.all_listings()
+                    if l.status in ("new", "presented"))
+        print(f"\nDone. {inbox} listings in the inbox — jobscout serve")
+        return 0
+
+
+def cmd_relabel(args: argparse.Namespace) -> int:
+    """Fix inbox listings with unknown arrangement (collected before
+    detection existed). Order: stored tags/description/location; then a
+    headless visit to the listing page to read arrangement pills
+    ('Remote' / 'Hybrid' / 'On-Site' chips, following aggregator
+    redirects); anything still silent is assumed onsite per the user's
+    rule, then hard filters run."""
+    from .normalize import (assume_onsite, hard_filter_reason,
+                            refine_arrangement)
+    with Database(args.db) as db:
+        profile = db.load_profile()
+        if profile is None:
+            print("No profile yet — run: jobscout profile interview")
+            return 1
+        targets = [l for l in db.all_listings()
+                   if l.status in ("new", "presented")
+                   and l.arrangement == "unknown"]
+        if not targets:
+            print("No unknown-arrangement listings in the inbox.")
+            return 0
+        print(f"{len(targets)} inbox listings with unknown arrangement.")
+
+        counts = {"stored data": 0, "page pills": 0, "assumed onsite": 0}
+        # stage 1: what the stored text/tags/location already say
+        still_unknown: list = []
+        for l in targets:
+            l.arrangement = refine_arrangement(l)
+            if l.arrangement == "unknown":
+                still_unknown.append(l)
+            else:
+                counts["stored data"] += 1
+
+        # stage 2: read pills off the live pages
+        if still_unknown and not args.no_fetch:
+            fetchable = {l.listing_id: l.url for l in still_unknown
+                         if l.url.startswith("http")}
+            print(f"Checking {len(fetchable)} listing pages for "
+                  "arrangement pills (headless, ~3s each)…")
+            try:
+                from .autofill import scan_pages_for_arrangement
+                found = scan_pages_for_arrangement(
+                    fetchable,
+                    on_each=lambda lid, url, arr: print(
+                        f"  [{lid}] {arr:8s} {url[:70]}", flush=True))
+            except ImportError:
+                print("playwright not installed — skipping page checks "
+                      "(pip install -e .[apply])")
+                found = {}
+            for l in still_unknown:
+                arr = found.get(l.listing_id, "unknown")
+                if arr != "unknown":
+                    l.arrangement = arr
+                    counts["page pills"] += 1
+
+        # stage 3: the user's rule — silence means onsite
+        filtered = 0
+        for l in targets:
+            if l.arrangement == "unknown":
+                assume_onsite(l)
+                counts["assumed onsite"] += 1
+            db.upsert_listing(l)
+            reason = hard_filter_reason(l, profile)
+            if reason:
+                db.mark_filtered(l.listing_id, reason)
+                filtered += 1
+
+        by_arr: dict[str, int] = {}
+        for l in targets:
+            by_arr[l.arrangement] = by_arr.get(l.arrangement, 0) + 1
+        print(f"\nRelabeled {len(targets)} listings: " +
+              ", ".join(f"{v} {k}" for k, v in sorted(by_arr.items())))
+        print("  via " + ", ".join(f"{k}: {v}" for k, v in counts.items()))
+        print(f"{filtered} now violate your requirements -> Hidden tab.")
         return 0
 
 
@@ -335,12 +520,35 @@ def cmd_apply(args: argparse.Namespace) -> int:
             print("Ollama offline — deterministic filling only; "
                   "unrecognized fields will be flagged for you.")
 
+        # draft a cover letter up front when opted in — saved to disk for
+        # review, attached only where a form has a cover-letter slot
+        cover_file, cover_text = None, ""
+        auto_cover = profile.applicant.get(
+            "auto_cover_letter", "y").lower().startswith("y")
+        if llm and auto_cover:
+            from .autofill import draft_cover_letter
+            print("Drafting cover letter (local LLM)…")
+            try:
+                cover_text = draft_cover_letter(llm, profile, listing)
+            except Exception:  # noqa: BLE001 — letters are never critical
+                cover_text = ""
+            if cover_text:
+                letters = Path("cover_letters")
+                letters.mkdir(exist_ok=True)
+                safe = "".join(c if c.isalnum() else "-"
+                               for c in listing.company)[:40]
+                cover_file = letters / f"{listing.listing_id}_{safe}.txt"
+                cover_file.write_text(cover_text, encoding="utf-8")
+                print(f"Cover letter draft: {cover_file} — review it!")
+
         print(f"Opening {listing.company} — {listing.title}")
         print(f"Resume: {rpath.name}. Filling… the browser will stay open "
               "for your review; NOTHING is submitted for you.")
         try:
             filler = FormFiller(profile, listing, rpath, llm,
-                                headless=args.headless)
+                                headless=args.headless,
+                                cover_file=cover_file,
+                                cover_text=cover_text)
         except ImportError:
             print("playwright not installed — pip install -e .[apply] "
                   "&& playwright install chromium")
@@ -411,7 +619,8 @@ def cmd_judge(args: argparse.Namespace) -> int:
         try:
             report = judge_listings(db, profile, client, top=top,
                                     rejudge=args.rejudge,
-                                    on_result=progress)
+                                    on_result=progress,
+                                    cull=not args.keep_low)
         except KeyboardInterrupt:
             print("\nInterrupted — verdicts so far are saved; re-run to "
                   "continue with what's left.")
@@ -473,7 +682,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_profile = sub.add_parser("profile", help="manage your professional profile")
     p_profile.add_argument("action",
-                           choices=["interview", "applicant", "show", "edit"])
+                           choices=["interview", "applicant", "expand",
+                                    "show", "edit"])
     p_profile.set_defaults(func=cmd_profile)
 
     p_comp = sub.add_parser("companies", help="ATS boards to crawl")
@@ -487,6 +697,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--name", default="", help="display name")
     p_comp.set_defaults(func=cmd_companies)
 
+    p_run = sub.add_parser(
+        "run", help="the whole pipeline: collect + score + judge + cull")
+    p_run.add_argument("--source", default="",
+                       help="comma-separated subset of sources")
+    p_run.add_argument("--limit", type=int, default=100,
+                       help="max results per aggregator search term")
+    p_run.set_defaults(func=cmd_run)
+
     p_collect = sub.add_parser("collect", help="fetch listings from all sources")
     p_collect.add_argument("--source", default="",
                            help="comma-separated subset, e.g. greenhouse,adzuna")
@@ -496,6 +714,13 @@ def build_parser() -> argparse.ArgumentParser:
                            help="re-process previously seen URLs to refresh "
                                 "stored data")
     p_collect.set_defaults(func=cmd_collect)
+
+    p_relabel = sub.add_parser(
+        "relabel", help="re-detect unknown arrangements (incl. page pills)")
+    p_relabel.add_argument("--no-fetch", action="store_true",
+                           help="skip visiting listing pages; stored data "
+                                "and the onsite assumption only")
+    p_relabel.set_defaults(func=cmd_relabel)
 
     p_purge = sub.add_parser(
         "purge", help="re-apply current requirements to the inbox")
@@ -557,6 +782,9 @@ def build_parser() -> argparse.ArgumentParser:
                               "judge everything not yet judged")
     p_judge.add_argument("--rejudge", action="store_true",
                          help="re-judge listings that already have an LLM verdict")
+    p_judge.add_argument("--keep-low", action="store_true",
+                         help="skip the auto-cull of judged listings "
+                              "scoring under 0.50")
     p_judge.add_argument("--model", default="",
                          help="override the Ollama model")
     p_judge.set_defaults(func=cmd_judge)
