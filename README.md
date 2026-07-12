@@ -132,7 +132,11 @@ refresh stored fields.
 - Sources: ATS crawlers (Greenhouse, Lever, Ashby, SmartRecruiters),
   remote boards (RemoteOK, WeWorkRemotely, Remotive), Adzuna API, and
   JobSpy (Indeed, Google Jobs, ZipRecruiter, LinkedIn guest). JobSpy
-  sources are best-effort: polite rates, may be rate-limited or blocked.
+  sources are best-effort: each site is queried separately with pauses
+  between calls, and the first failure benches that site for the rest
+  of the run (repeat hits against a 403 make blocks worse, not better).
+  If a site stays hostile, drop it via `jobspy.sites` in secrets.json —
+  ZipRecruiter inventory largely reaches you through Adzuna anyway.
 - The ATS registry grows itself: any collected URL that reveals a
   greenhouse/lever/ashby/smartrecruiters board auto-registers that
   company; `jobscout companies discover` sweeps stored listings the

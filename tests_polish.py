@@ -130,6 +130,62 @@ def test_cover_letter_plumbing():
     print("cover letter plumbing OK")
 
 
+def test_jobspy_circuit_breaker():
+    """One failure (or empty response) benches a site for the whole run
+    instead of re-hitting it per search term — repeat requests against a
+    403 escalate blocks."""
+    import sys
+    import types
+    from jobscout.sources import jobspy_source
+    from jobscout.sources.base import SearchQuery
+
+    calls = []
+
+    class FakeDF:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def to_dict(self, kind):
+            return self._rows
+
+    def fake_scrape(site_name, search_term, **kw):
+        site = site_name[0]
+        calls.append((site, search_term))
+        if site == "zip_recruiter":
+            raise RuntimeError("403 forbidden aa")
+        if site == "linkedin":
+            return FakeDF([])
+        return FakeDF([{"job_url": f"https://{site}.example/{search_term}",
+                        "title": "Data Engineer", "company": "A",
+                        "location": "US", "site": site}])
+
+    fake_mod = types.ModuleType("jobspy")
+    fake_mod.scrape_jobs = fake_scrape
+    old_mod = sys.modules.get("jobspy")
+    sys.modules["jobspy"] = fake_mod
+    old_pause = jobspy_source.PAUSE_BETWEEN_CALLS
+    jobspy_source.PAUSE_BETWEEN_CALLS = 0
+    try:
+        adapter = jobspy_source.JobSpyAdapter()
+        got = adapter.fetch(SearchQuery(
+            terms=["data engineer", "platform engineer"]))
+        per_site = {}
+        for site, _ in calls:
+            per_site[site] = per_site.get(site, 0) + 1
+        assert per_site["zip_recruiter"] == 1     # benched after the 403
+        assert per_site["linkedin"] == 1          # benched after empty
+        assert per_site["indeed"] == 2            # healthy sites: per term
+        assert per_site["google"] == 2
+        assert len(got) == 4                      # indeed+google × 2 terms
+    finally:
+        jobspy_source.PAUSE_BETWEEN_CALLS = old_pause
+        if old_mod is not None:
+            sys.modules["jobspy"] = old_mod
+        else:
+            del sys.modules["jobspy"]
+    print("jobspy circuit breaker OK")
+
+
 def test_dashboard_filters_search_pagination():
     from jobscout.dashboard import DashboardServer, PAGE_SIZE
     path = _tmp_db()
@@ -264,5 +320,6 @@ test_board_health()
 test_estimated_salary_tag_and_format()
 test_cli_wiring()
 test_cover_letter_plumbing()
+test_jobspy_circuit_breaker()
 test_dashboard_filters_search_pagination()
 print("ALL POLISH TESTS PASSED")
