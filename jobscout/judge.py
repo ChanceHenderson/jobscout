@@ -12,6 +12,7 @@ spending tokens on a hard no.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from .db import Database
@@ -20,6 +21,11 @@ from .models import Listing, Profile
 
 JUDGE_BLEND = 0.45  # final = 0.55*mechanical + 0.45*llm
 CULL_THRESHOLD = 0.50  # judged listings below this are auto-rejected
+
+# LLM concerns that contradict source-confirmed remote arrangement
+_ARRANGEMENT_CON = re.compile(
+    r"on.?site|in.?office|in.?person|relocat|hybrid|not (fully )?remote|"
+    r"commut", re.I)
 
 JUDGE_SCHEMA = {
     "type": "object",
@@ -71,6 +77,7 @@ def build_prompt(profile: Profile, listing: Listing) -> str:
         f"{listing.salary_min or '?'}-{listing.salary_max or '?'} "
         f"{listing.salary_currency}"
         if (listing.salary_min or listing.salary_max) else "not listed")
+    tags = ", ".join(listing.tags) if listing.tags else "(none)"
     return f"""You are a careful job-search assistant scoring one listing \
 for one candidate.
 
@@ -80,7 +87,13 @@ CANDIDATE
 LISTING
 Company: {listing.company}
 Title: {listing.title}
-Location: {listing.location or 'unknown'} ({listing.arrangement})
+Location: {listing.location or 'unknown'}
+Work arrangement: {listing.arrangement.upper()} — this comes from the \
+source's structured data and is authoritative. Do NOT raise \
+onsite/hybrid/relocation concerns for a REMOTE listing (a city in the \
+location field is just the team's base) unless the description \
+explicitly contradicts it.
+Tags: {tags}
 Compensation: {comp}
 Description:
 {listing.description[:6000]}
@@ -171,6 +184,10 @@ def judge_listings(db: Database, profile: Profile, client: OllamaClient,
         breakdown["llm"] = round(fit, 4)
         pros = [s.strip() for s in verdict.get("strengths", []) if s.strip()]
         cons = [c.strip() for c in verdict.get("concerns", []) if c.strip()]
+        # structured data outranks the model: a source-confirmed remote
+        # job can't have onsite/relocation concerns
+        if l.arrangement == "remote":
+            cons = [c for c in cons if not _ARRANGEMENT_CON.search(c)]
         if verdict.get("seniority_match") != "match":
             cons.insert(0, f"seniority: {verdict['seniority_match']} "
                            "the candidate's level")

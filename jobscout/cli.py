@@ -573,6 +573,13 @@ def cmd_apply(args: argparse.Namespace) -> int:
 
         report = filler.run(keep_open=not args.no_wait)
         db.set_application_notes(app_id, report.notes())
+        if report.captured:
+            profile.custom_answers.update(report.captured)
+            db.save_profile(profile)
+            print(f"Learned {len(report.captured)} answers you typed — "
+                  "they'll autofill on future applications:")
+            for q, a in report.captured.items():
+                print(f"  {q[:60]}: {a[:50]}")
         if args.headless or args.no_wait:
             print(report.summary())
         return 0

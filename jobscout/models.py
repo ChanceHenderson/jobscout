@@ -60,6 +60,10 @@ class Profile:
     # links, …) captured by the interview's application section. String
     # values; keys listed in interview.APPLICANT_QUESTIONS.
     applicant: dict[str, str] = field(default_factory=dict)
+    # answers harvested from questions the user filled by hand during
+    # apply sessions: normalized question text -> their answer. Reused on
+    # future forms via fuzzy label match.
+    custom_answers: dict[str, str] = field(default_factory=dict)
     updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_json(self) -> str:

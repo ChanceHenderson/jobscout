@@ -145,6 +145,33 @@ def test_judge():
     print("judge OK")
 
 
+def test_remote_con_filter():
+    """Structured arrangement data outranks the model: a source-confirmed
+    remote listing can't accumulate onsite/relocation concerns."""
+    path = _tmp_db()
+    with Database(path) as db:
+        lid, _ = db.upsert_listing(L(
+            url="https://x.example/rem", arrangement="remote",
+            location="Austin, TX", tags=["Remote"]))
+        db.update_score(lid, 0.80, {"title": 1.0}, "")
+        client = FakeClient(verdicts=[
+            {"fit_score": 0.9, "seniority_match": "match",
+             "strengths": ["good stack"],
+             "concerns": ["position appears to be on-site in Austin",
+                          "may require relocation",
+                          "salary not listed"],
+             "rationale": "Solid fit."}])
+        judge_listings(db, PROFILE, client, top=5)
+        got = db.get_listing(lid)
+        assert got.cons == ["salary not listed"]
+        # …and the prompt asserted the arrangement + showed the pills
+        assert "REMOTE" in client.prompts[0]
+        assert "authoritative" in client.prompts[0]
+        assert "Tags: Remote" in client.prompts[0]
+    os.unlink(path)
+    print("remote con filter OK")
+
+
 def test_extract_terms():
     terms = extract_terms("Senior Data Engineer, Streaming Platform")
     assert "data" in terms and "streaming" in terms and "platform" in terms
@@ -241,6 +268,7 @@ def test_profile_roundtrip_notes():
 
 test_prompt()
 test_judge()
+test_remote_con_filter()
 test_extract_terms()
 test_learn_deterministic()
 test_learn_with_llm()

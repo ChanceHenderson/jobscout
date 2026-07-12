@@ -147,9 +147,10 @@ FORM_HTML = """<!doctype html><html><body><form>
   <label for="ln">Last Name</label><input id="ln" type="text">
   <label for="em">Email Address</label><input id="em" type="email">
   <label for="pcc">Phone Country Code</label>
-  <select id="pcc"><option>Please select</option>
-    <option>Canada (+1)</option><option>United States (+1)</option>
-    <option>Germany (+49)</option></select>
+  <div role="combobox" aria-expanded="false">
+    <input id="pcc" aria-autocomplete="list" autocomplete="off">
+  </div>
+  <div id="pcclist" hidden></div>
   <label for="ph">Phone</label><input id="ph" type="tel">
   <label for="li">LinkedIn URL</label><input id="li" type="text">
   <label for="sal">What are your salary expectations?</label>
@@ -189,6 +190,30 @@ FORM_HTML = """<!doctype html><html><body><form>
       });
     }
   });
+
+  // searchable country-code combobox: >30 options, filters as you type
+  // (mirrors Greenhouse's phone country dropdown)
+  const pcc = document.getElementById('pcc');
+  const pl = document.getElementById('pcclist');
+  const countries = Array.from({length: 34},
+      (_, i) => 'Country' + i + ' (+' + (i + 2) + ')')
+      .concat(['United States (+1)', 'Canada (+1)']);
+  function renderPcc(filter) {
+    pl.hidden = false;
+    pl.innerHTML = '';
+    for (const c of countries.filter(
+         c => c.toLowerCase().includes(filter.toLowerCase()))) {
+      const d = document.createElement('div');
+      d.setAttribute('role', 'option');
+      d.textContent = c;
+      d.addEventListener('click', () => {
+        pcc.value = c; pl.hidden = true;
+      });
+      pl.appendChild(d);
+    }
+  }
+  pcc.addEventListener('click', () => renderPcc(pcc.value));
+  pcc.addEventListener('input', () => renderPcc(pcc.value));
 </script>
 </body></html>"""
 
@@ -286,6 +311,63 @@ def test_manual_ats_mode():
     print("manual ats OK")
 
 
+def test_typography():
+    from jobscout.autofill import enforce_typography as t
+    assert t("I build data—and love it—daily") == \
+        "I build data - and love it - daily"
+    assert t("2019–2024 “great” years… I’m in") == \
+        "2019-2024 \"great\" years... I'm in"
+    # user's template legitimizes a character — then it's preserved
+    assert t("wrote this—myself", template="I—use em dashes") == \
+        "wrote this—myself"
+    assert t("plain - already") == "plain - already"
+    print("typography OK")
+
+
+def test_custom_answers_reuse():
+    from jobscout.autofill import classify_field, FormField
+    p = Profile(name="C", applicant={"email": "e@x.com"},
+                custom_answers={
+                    "What is your favorite text editor?": "Neovim",
+                    "GitHub username": "chance"})
+    # near-identical wording on a new form reuses the saved answer
+    a, v, d = classify_field(
+        FormField("What's your favorite text editor?", "text"), p)
+    assert a == "fill" and v == "Neovim" and "saved answer" in d
+    # unrelated questions still go to the LLM
+    a, _, _ = classify_field(FormField("Favorite cuisine?", "text"), p)
+    assert a == "llm"
+    print("custom answers reuse OK")
+
+
+def test_answer_harvesting():
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("answer harvesting SKIPPED (playwright not installed)")
+        return
+    from jobscout.autofill import FormFiller
+    tmp = Path(tempfile.mkdtemp())
+    form_path = tmp / "form.html"
+    form_path.write_text(FORM_HTML, encoding="utf-8")
+    resume = tmp / "r.pdf"; resume.write_bytes(b"%PDF")
+    listing = L(url=form_path.as_uri())
+    filler = FormFiller(PROFILE, listing, resume, llm=None, headless=True)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(form_path.as_uri())
+        # the user types into fields the filler had flagged
+        page.fill("#fav", "Neovim")
+        page.fill("#beh", "One time at band camp...")   # long-form: never
+        flagged = {"Favorite text editor?",
+                   "Describe a time you resolved a production incident"}
+        captured = filler._snapshot_answers(page, flagged)
+        assert captured == {"Favorite text editor?": "Neovim"}
+        browser.close()
+    print("answer harvesting OK")
+
+
 def test_dashboard_apply_endpoint():
     from jobscout.dashboard import DashboardServer
     fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
@@ -335,7 +417,10 @@ test_suggest_resume()
 test_application_mode()
 test_classify_field()
 test_best_option()
+test_typography()
+test_custom_answers_reuse()
 test_form_filler_end_to_end()
+test_answer_harvesting()
 test_manual_ats_mode()
 test_dashboard_apply_endpoint()
 print("ALL AUTOFILL TESTS PASSED")

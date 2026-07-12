@@ -103,6 +103,9 @@ class ApplyReport:
     mode: str = "auto"
     resume_used: str = ""
     fields: list[FieldReport] = field(default_factory=list)
+    # question -> answer the user typed by hand before closing the
+    # browser; saved to the profile for future applications
+    captured: dict[str, str] = field(default_factory=dict)
     error: str = ""
 
     @property
@@ -337,6 +340,16 @@ def classify_field(f: FormField, profile: Profile,
                 return "fill", value, key
             return "needs_you", "", f"no profile answer for '{key}' — " \
                                     "re-run: jobscout profile interview"
+    # answers the user typed by hand on earlier applications
+    if profile.custom_answers:
+        best_score, best_key = 0.0, ""
+        for k in profile.custom_answers:
+            s = fuzz.token_set_ratio(label.lower(), k.lower())
+            if s > best_score:
+                best_score, best_key = s, k
+        if best_score >= 92:
+            return ("fill", profile.custom_answers[best_key],
+                    "your saved answer from an earlier application")
     return "llm", "", ""
 
 
@@ -377,6 +390,28 @@ MOTIVATION_SCHEMA = {
     "properties": {"text": {"type": "string"}},
     "required": ["text"],
 }
+
+# LLM-typical punctuation is a dead giveaway in a "handwritten" letter.
+# Anything fancy that the user's own template doesn't contain gets
+# converted to plain ASCII — deterministically, after generation, so the
+# model never gets the final word on typography.
+_TYPOGRAPHY = [
+    ("—", " - "),   # em dash
+    ("–", "-"),     # en dash
+    ("‘", "'"), ("’", "'"),
+    ("“", '"'), ("”", '"'),
+    ("…", "..."),
+]
+
+
+def enforce_typography(text: str, template: str = "") -> str:
+    for fancy, plain in _TYPOGRAPHY:
+        if fancy in text and fancy not in template:
+            if fancy == "—":
+                text = re.sub(r"\s*—\s*", plain, text)
+            else:
+                text = text.replace(fancy, plain)
+    return text
 
 
 def llm_field_answer(client: OllamaClient, f: FormField,
@@ -428,8 +463,10 @@ application with the SMALLEST possible edits:
 - update company/role references to: {listing.title} at {listing.company}
 - adjust or add AT MOST 1-2 sentences so the letter speaks to the
   requirements actually stated in the posting below
-- preserve the candidate's wording, tone, structure, and quirks
-  everywhere else; the result must not read as auto-generated
+- preserve the candidate's wording, tone, structure, punctuation habits,
+  and quirks everywhere else; the result must not read as auto-generated
+- plain ASCII punctuation only: regular hyphens, straight quotes, no em
+  dashes
 - never invent skills, projects, or facts not in the template
 
 TEMPLATE:
@@ -449,14 +486,15 @@ body to the SPECIFIC requirements and responsibilities stated in the
 posting — mirror the strongest matches from the candidate's background
 to them, rather than writing a generic introduction. Professional but
 not stiff, grounded ONLY in the background below — never invent
-projects, employers, or numbers.
+projects, employers, or numbers. Plain ASCII punctuation only: regular
+hyphens, straight quotes, no em dashes.
 
 Candidate narrative: {profile.narrative}
 Experience: {exp}
 Role: {listing.title} at {listing.company}
 Posting excerpt: {listing.description[:2500]}"""
     out = client.chat_json(prompt, MOTIVATION_SCHEMA, temperature=0.5)
-    return out.get("text", "").strip()
+    return enforce_typography(out.get("text", "").strip(), template)
 
 
 def draft_motivation(client: OllamaClient, profile: Profile,
@@ -466,11 +504,14 @@ text, no salutation) to "Why do you want to work at {listing.company}?"
 for this candidate. Be specific to the role, honest, and grounded ONLY
 in the candidate background below — do not invent projects or facts.
 
+Plain ASCII punctuation only: regular hyphens, straight quotes, no em
+dashes.
+
 Candidate: {profile.narrative}
 Role: {listing.title} at {listing.company}
 Posting excerpt: {listing.description[:1500]}"""
     out = client.chat_json(prompt, MOTIVATION_SCHEMA, temperature=0.5)
-    return out.get("text", "").strip()
+    return enforce_typography(out.get("text", "").strip())
 
 
 # ---------- the filler ----------
@@ -547,12 +588,22 @@ class FormFiller:
                     tag = el.evaluate("e => e.tagName.toLowerCase()")
                     itype = (el.get_attribute("type") or "").lower()
                     label = self._label_for(frame, el)
-                    # JS dropdowns (Greenhouse/react-select): an input or
-                    # div with role=combobox — options appear on click
-                    if tag != "select" and (
-                            (el.get_attribute("role") or "") == "combobox"
-                            or (el.get_attribute("aria-haspopup") or "")
-                            == "listbox"):
+                    # JS dropdowns (Greenhouse/react-select): the combobox
+                    # role can sit on the element itself OR a wrapper div
+                    # (phone country code does the latter); searchable
+                    # variants mark the input aria-autocomplete
+                    if tag not in ("input", "select", "textarea") \
+                            and el.evaluate(
+                                "e => !!e.querySelector("
+                                "'input, select, textarea')"):
+                        continue  # wrapper div; its inner input is collected
+                    if tag != "select" and el.evaluate(
+                            """e => e.getAttribute('role') === 'combobox'
+                                || e.getAttribute('aria-haspopup') === 'listbox'
+                                || !!e.getAttribute('aria-autocomplete')
+                                || !!e.closest('[role=combobox]')
+                                || (e.getAttribute('aria-controls') || '')
+                                    .toLowerCase().includes('listbox')"""):
                         fields.append(FormField(label, "combobox", [],
                                                 el, frame))
                         continue
@@ -635,6 +686,44 @@ class FormFiller:
         if not any(f.role == "cover" for f in files) and unassigned:
             unassigned.pop(0).role = "cover"
 
+    def _field_value(self, f: FormField) -> str:
+        """Current user-visible value of a field (for answer harvesting)."""
+        try:
+            if f.kind in ("text", "textarea", "combobox"):
+                tag = f.handle.evaluate("e => e.tagName.toLowerCase()")
+                if tag in ("input", "textarea"):
+                    return (f.handle.input_value() or "").strip()
+                return (f.handle.inner_text() or "").strip()
+            if f.kind == "select":
+                return (f.handle.evaluate(
+                    "e => e.selectedIndex > 0 "
+                    "? e.options[e.selectedIndex].textContent : ''")
+                    or "").strip()
+            if f.kind == "radio":
+                for i, h in enumerate(f.handle):
+                    if h.is_checked():
+                        return f.options[i]
+        except Exception:  # noqa: BLE001 — stale/re-rendered element
+            pass
+        return ""
+
+    def _snapshot_answers(self, page, flagged: set[str]) -> dict[str, str]:
+        """Read what the user has typed into the fields we couldn't
+        answer. Job-specific prose (long-form, motivation) and consent
+        boxes are never harvested — only reusable facts."""
+        captured: dict[str, str] = {}
+        for f in self._collect_fields(page):
+            label = f.label.strip()
+            if label not in flagged or f.kind in ("file", "checkbox"):
+                continue
+            if _LONGFORM_RE.search(label) or _MOTIVATION_RE.search(label) \
+                    or _CONSENT_RE.search(label):
+                continue
+            value = self._field_value(f)
+            if value and len(value) <= 300:
+                captured[label] = value
+        return captured
+
     def _fill_one(self, f: FormField, report: ApplyReport) -> None:
         action, value, detail = classify_field(f, self.profile, self.listing)
 
@@ -716,8 +805,23 @@ class FormFiller:
                 # JS dropdown: open it, read the rendered options, click
                 # the match; Escape and flag when nothing matches
                 f.handle.click()
-                f.frame.wait_for_timeout(700)
+                f.frame.wait_for_timeout(600)
                 opt_els = f.frame.query_selector_all('[role="option"]')
+                # searchable lists (country codes) are long/virtualized:
+                # typing filters them down to the real options
+                if len(opt_els) == 0 or len(opt_els) > 30:
+                    try:
+                        f.handle.fill("")
+                        f.handle.type(re.sub(r"\s*\(.*", "", value)[:25],
+                                      delay=25)
+                        f.frame.wait_for_timeout(600)
+                        opt_els = f.frame.query_selector_all(
+                            '[role="option"]')
+                    except Exception:  # noqa: BLE001 — not typeable
+                        pass
+                if not opt_els:  # one more beat for slow renders
+                    f.frame.wait_for_timeout(700)
+                    opt_els = f.frame.query_selector_all('[role="option"]')
                 texts = [(o.inner_text() or "").strip() for o in opt_els]
                 opt = best_option([t for t in texts if t], value)
                 if opt is None:
@@ -751,10 +855,19 @@ class FormFiller:
                              resume_used=self.resume_file.name)
         with self._pw() as p:
             # no_viewport: the page tracks the real window size, so the
-            # user can resize/maximize while reviewing
-            browser = p.chromium.launch(headless=self.headless,
-                                        args=["--start-maximized"])
+            # user can resize/maximize while reviewing. Prefer the user's
+            # installed Chrome build over bundled Chromium — it's their
+            # real browser (standard UA); we do NOT mask automation.
+            launch_kw = dict(headless=self.headless,
+                             args=["--start-maximized"])
+            try:
+                browser = p.chromium.launch(channel="chrome", **launch_kw)
+            except Exception:  # noqa: BLE001 — Chrome not installed
+                browser = p.chromium.launch(**launch_kw)
             context = browser.new_context(no_viewport=True)
+            # fail fast: a widget that refuses input should become a
+            # needs-you line in seconds, not a 30s-per-field stall
+            context.set_default_timeout(5000)
             page = context.new_page()
             try:
                 page.goto(self.listing.url, wait_until="domcontentloaded",
@@ -793,10 +906,20 @@ class FormFiller:
             if keep_open and not self.headless:
                 print(report.summary())
                 print("\nBrowser stays open — review, finish the '!' "
-                      "items, click submit, then close the window.")
+                      "items, click submit, then close the window. "
+                      "Answers you type into flagged questions are saved "
+                      "for future applications.")
+                flagged = {fr.label.strip() for fr in report.fields
+                           if fr.action == "needs_you"}
+                # poll while the user works: the last snapshot before the
+                # window closes is what we keep (the DOM is gone after)
                 try:
-                    page.wait_for_event("close", timeout=0)
-                except Exception:  # noqa: BLE001 — browser closed entirely
+                    while True:
+                        page.wait_for_timeout(4000)
+                        snap = self._snapshot_answers(page, flagged)
+                        if snap:
+                            report.captured = snap
+                except Exception:  # noqa: BLE001 — window closed
                     pass
             browser.close()
         return report
