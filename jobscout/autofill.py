@@ -203,6 +203,37 @@ def scan_pages_for_arrangement(urls_by_id: dict[int, str],
     return results
 
 
+def open_profile_browser(url: str = "") -> None:
+    """Open the persistent apply-browser profile with no application in
+    progress — for logging into job boards ahead of time. Sessions (and
+    any passwords the user lets Chrome itself save) persist in
+    browser_profile/ and are reused by every future apply."""
+    from playwright.sync_api import sync_playwright  # noqa: PLC0415
+    launch_kw = dict(headless=False, args=["--start-maximized"])
+    profile_dir = str(Path("browser_profile").absolute())
+    with sync_playwright() as p:
+        try:
+            context = p.chromium.launch_persistent_context(
+                profile_dir, channel="chrome", no_viewport=True, **launch_kw)
+        except Exception:  # noqa: BLE001 — Chrome not installed
+            context = p.chromium.launch_persistent_context(
+                profile_dir, no_viewport=True, **launch_kw)
+        page = context.pages[0] if context.pages else context.new_page()
+        if url:
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            except Exception:  # noqa: BLE001
+                pass
+        print("Log in to whatever boards you like — sessions persist for "
+              "future applies. Close the window when done.")
+        try:
+            while context.pages:
+                context.pages[0].wait_for_timeout(1000)
+        except Exception:  # noqa: BLE001 — window closed
+            pass
+        context.close()
+
+
 # ---------- deterministic label matching ----------
 
 # label regex → applicant key. ORDER MATTERS: question-style matchers run

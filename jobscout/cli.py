@@ -623,6 +623,21 @@ def cmd_apply(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_browser(args: argparse.Namespace) -> int:
+    """Open the persistent apply-browser profile for ahead-of-time
+    logins (Adzuna etc.). JobScout never types or stores passwords; you
+    log in yourself, and Chrome's own password manager may remember it
+    inside this profile if you tell it to."""
+    from .autofill import open_profile_browser
+    try:
+        open_profile_browser(args.url)
+    except ImportError:
+        print("playwright not installed — pip install -e .[apply] "
+              "&& playwright install chromium")
+        return 1
+    return 0
+
+
 def cmd_judge(args: argparse.Namespace) -> int:
     from .judge import judge_listings
     from .llm import OllamaClient, OllamaError
@@ -825,6 +840,13 @@ def build_parser() -> argparse.ArgumentParser:
                          help="don't hold the process open until the "
                               "browser closes")
     p_apply.set_defaults(func=cmd_apply)
+
+    p_browser = sub.add_parser(
+        "browser", help="open the persistent apply-browser profile to log "
+                        "into job boards ahead of time")
+    p_browser.add_argument("url", nargs="?", default="",
+                           help="optional URL to open (e.g. an Adzuna login)")
+    p_browser.set_defaults(func=cmd_browser)
 
     p_judge = sub.add_parser("judge",
                              help="LLM second opinion on the top matches")
