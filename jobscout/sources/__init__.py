@@ -6,11 +6,13 @@ from __future__ import annotations
 from .adzuna import AdzunaAdapter
 from .ashby import AshbyAdapter
 from .greenhouse import GreenhouseAdapter
+from .hackernews import HackerNewsAdapter
 from .jobspy_source import JobSpyAdapter
 from .lever import LeverAdapter
 from .remoteok import RemoteOKAdapter
 from .remotive import RemotiveAdapter
 from .smartrecruiters import SmartRecruitersAdapter
+from .usajobs import USAJobsAdapter
 from .weworkremotely import WeWorkRemotelyAdapter
 
 ADAPTERS = {
@@ -21,6 +23,8 @@ ADAPTERS = {
     "remoteok": RemoteOKAdapter,
     "weworkremotely": WeWorkRemotelyAdapter,
     "remotive": RemotiveAdapter,
+    "usajobs": USAJobsAdapter,
+    "hackernews": HackerNewsAdapter,
     "adzuna": AdzunaAdapter,
     "jobspy": JobSpyAdapter,
 }

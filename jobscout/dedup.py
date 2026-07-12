@@ -27,9 +27,11 @@ MIN_DESC_LEN = 200          # below this, fall back to location check
 # lower = more canonical
 SOURCE_PRIORITY = {
     "greenhouse": 0, "lever": 0, "ashby": 0, "smartrecruiters": 0,
-    # paid remote boards: usually direct employer posts, cleaner than
-    # scraped mirrors but less canonical than the ATS itself
-    "remoteok": 1, "weworkremotely": 1, "remotive": 1,
+    # direct/authoritative posts: USAJobs (official gov), remote boards
+    # and HN (direct employer posts) — cleaner than scraped mirrors but
+    # less canonical than the ATS itself
+    "usajobs": 0,
+    "remoteok": 1, "weworkremotely": 1, "remotive": 1, "hackernews": 1,
     "adzuna": 2,
 }
 

@@ -59,12 +59,13 @@ class PoliteSession:
             time.sleep(MIN_REQUEST_INTERVAL - elapsed)
         self._last_request[host] = time.monotonic()
 
-    def _get(self, url: str, params: Optional[dict],
-             timeout: float) -> Optional[requests.Response]:
+    def _get(self, url: str, params: Optional[dict], timeout: float,
+             headers: Optional[dict] = None) -> Optional[requests.Response]:
         for attempt in range(MAX_RETRIES):
             self._pace(url)
             try:
-                resp = self.session.get(url, params=params, timeout=timeout)
+                resp = self.session.get(url, params=params, timeout=timeout,
+                                        headers=headers)
             except requests.RequestException:
                 time.sleep(BACKOFF_BASE * (2 ** attempt))
                 continue
@@ -79,8 +80,9 @@ class PoliteSession:
         return None
 
     def get_json(self, url: str, params: Optional[dict] = None,
-                 timeout: float = 30.0) -> Optional[dict | list]:
-        resp = self._get(url, params, timeout)
+                 timeout: float = 30.0,
+                 headers: Optional[dict] = None) -> Optional[dict | list]:
+        resp = self._get(url, params, timeout, headers)
         if resp is None:
             return None
         try:
