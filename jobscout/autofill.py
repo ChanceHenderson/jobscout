@@ -19,6 +19,7 @@ in an ApplyReport shown on the dashboard's Submitted tab.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -911,6 +912,49 @@ class FormFiller:
                 break  # no entry button at all — already on the form page
         return page
 
+    _APPLICATION_H1 = re.compile(r"^\s*application for", re.I)
+    APPLICATION_WAIT_S = 600
+
+    def _find_application_page(self, context):
+        """The tab (any tab, any frame) showing an application page —
+        detected by an <h1> beginning with 'Application for'."""
+        for pg in context.pages:
+            try:
+                for frame in pg.frames:
+                    for h1 in frame.query_selector_all("h1"):
+                        if self._APPLICATION_H1.match(
+                                h1.inner_text() or ""):
+                            return pg
+            except Exception:  # noqa: BLE001 — page mid-navigation
+                continue
+        return None
+
+    def _await_application_page(self, context, report: ApplyReport):
+        """Adzuna flow: after 'No thanks, take me to the job' the user
+        navigates the login/redirect maze by hand; we watch every tab
+        until the application page appears, then take over. Returns the
+        page, or None when it never showed (nothing gets filled)."""
+        print("Adzuna flow: navigate (and log in if needed) until the "
+              "application page appears — I'll start filling the moment "
+              "an 'Application for …' heading shows up. "
+              f"({self.APPLICATION_WAIT_S // 60} min timeout)")
+        deadline = time.monotonic() + self.APPLICATION_WAIT_S
+        while time.monotonic() < deadline:
+            found = self._find_application_page(context)
+            if found is not None:
+                found.wait_for_timeout(800)
+                return found
+            if not context.pages:
+                report.error = ("browser closed before the application "
+                                "page appeared")
+                return None
+            time.sleep(2)
+        report.fields.append(FieldReport(
+            "application page", "needs_you",
+            "no 'Application for …' page appeared within "
+            f"{self.APPLICATION_WAIT_S // 60} min — nothing was filled"))
+        return None
+
     def run(self, keep_open: bool = True) -> ApplyReport:
         report = ApplyReport(self.listing.listing_id or 0, self.listing.url,
                              mode=application_mode(self.listing.url),
@@ -952,11 +996,20 @@ class FormFiller:
                 page.wait_for_timeout(2500)
                 page = self._click_interstitials(context, page)
 
+                fillable = True
+                if report.mode == "auto" and not self.headless \
+                        and "adzuna" in self.listing.url.lower():
+                    found = self._await_application_page(context, report)
+                    if found is None:
+                        fillable = False
+                    else:
+                        page = found
+
                 if report.mode == "manual":
                     report.fields.append(FieldReport(
                         "whole application", "needs_you",
                         "this ATS requires an account — filling is manual"))
-                else:
+                elif fillable:
                     fields = self._collect_fields(page)
                     if not fields:
                         # some boards need an Apply click to reveal the form

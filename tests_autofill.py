@@ -380,6 +380,37 @@ def test_interstitial_chain():
     print("interstitial chain OK")
 
 
+def test_application_page_detection():
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("application page detection SKIPPED (playwright missing)")
+        return
+    from jobscout.autofill import FormFiller
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / "listing.html").write_text(
+        "<html><body><h1>Data Engineer at Acme</h1></body></html>",
+        encoding="utf-8")
+    (tmp / "app.html").write_text(
+        "<html><body><h1>  Application for Data Engineer</h1>"
+        "<form><input></form></body></html>", encoding="utf-8")
+    resume = tmp / "r.pdf"; resume.write_bytes(b"%PDF")
+    filler = FormFiller(PROFILE, L(url="https://x.example/1"), resume,
+                        headless=True)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        context = browser.new_context()
+        p1 = context.new_page(); p1.goto((tmp / "listing.html").as_uri())
+        # no application page yet
+        assert filler._find_application_page(context) is None
+        # the user opens the application page in a second tab
+        p2 = context.new_page(); p2.goto((tmp / "app.html").as_uri())
+        found = filler._find_application_page(context)
+        assert found is p2
+        browser.close()
+    print("application page detection OK")
+
+
 def test_typography():
     from jobscout.autofill import enforce_typography as t
     assert t("I build data—and love it—daily") == \
@@ -489,6 +520,7 @@ test_best_option()
 test_preferred_apply_url()
 test_password_hard_rule()
 test_interstitial_chain()
+test_application_page_detection()
 test_typography()
 test_custom_answers_reuse()
 test_form_filler_end_to_end()
