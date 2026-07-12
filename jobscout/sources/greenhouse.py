@@ -21,18 +21,26 @@ class GreenhouseAdapter(SourceAdapter):
 
     def fetch(self, query: SearchQuery,
               companies: Iterable[dict] = ()) -> list[Listing]:
+        from ..normalize import canonical_url_key
         out: list[Listing] = []
-        for co in companies:
+        companies = list(companies)
+        total = len(companies)
+        for i, co in enumerate(companies, 1):
+            slug = co["slug"]
+            before = len(out)
             data = self.http.get_json(
-                BOARD_URL.format(slug=co["slug"]), params={"content": "true"}
+                BOARD_URL.format(slug=slug), params={"content": "true"}
             )
             if not data or "jobs" not in data:
+                # progress line even for dead/unreachable boards so the
+                # user can watch a large crawl advance
+                print(f"  #{i}/{total} greenhouse:{slug} — unreachable",
+                      flush=True)
                 continue
-            from ..normalize import canonical_url_key
-            self.board_urls[co["slug"]] = {
+            self.board_urls[slug] = {
                 canonical_url_key(j.get("absolute_url", ""))
                 for j in data["jobs"]}
-            company_name = co.get("name") or co["slug"]
+            company_name = co.get("name") or slug
             for job in data["jobs"]:
                 title = job.get("title", "")
                 if not title_matches(title, query.terms):
@@ -57,4 +65,7 @@ class GreenhouseAdapter(SourceAdapter):
                     posted_at=job.get("updated_at"),
                     tags=tags,
                 ))
+            print(f"  #{i}/{total} greenhouse:{slug} — "
+                  f"{len(data['jobs'])} jobs, {len(out) - before} match",
+                  flush=True)
         return out

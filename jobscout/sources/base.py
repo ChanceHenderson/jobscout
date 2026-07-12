@@ -20,6 +20,10 @@ USER_AGENT = "JobScout/0.1 (personal job-search tool; single user; low volume)"
 MIN_REQUEST_INTERVAL = 1.0   # seconds between requests to the same host
 MAX_RETRIES = 3
 BACKOFF_BASE = 5.0           # 5s, 10s, 20s on 429/5xx
+# (connect, read): fail fast if a host won't connect, but give a slow
+# board plenty of read time so it isn't dropped mid-response during a
+# large multi-hundred-board crawl
+DEFAULT_TIMEOUT = (15.0, 60.0)
 
 
 @dataclass
@@ -59,7 +63,7 @@ class PoliteSession:
             time.sleep(MIN_REQUEST_INTERVAL - elapsed)
         self._last_request[host] = time.monotonic()
 
-    def _get(self, url: str, params: Optional[dict], timeout: float,
+    def _get(self, url: str, params: Optional[dict], timeout,
              headers: Optional[dict] = None) -> Optional[requests.Response]:
         for attempt in range(MAX_RETRIES):
             self._pace(url)
@@ -80,7 +84,7 @@ class PoliteSession:
         return None
 
     def get_json(self, url: str, params: Optional[dict] = None,
-                 timeout: float = 30.0,
+                 timeout=DEFAULT_TIMEOUT,
                  headers: Optional[dict] = None) -> Optional[dict | list]:
         resp = self._get(url, params, timeout, headers)
         if resp is None:
@@ -91,7 +95,7 @@ class PoliteSession:
             return None
 
     def get_text(self, url: str, params: Optional[dict] = None,
-                 timeout: float = 30.0) -> Optional[str]:
+                 timeout=DEFAULT_TIMEOUT) -> Optional[str]:
         """For non-JSON endpoints (RSS feeds)."""
         resp = self._get(url, params, timeout)
         return resp.text if resp is not None else None
