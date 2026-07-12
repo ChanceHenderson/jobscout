@@ -104,51 +104,61 @@ class JobSpyAdapter(SourceAdapter):
     def _to_listings(self, rows: list[dict], seen: set[str]) -> list[Listing]:
         out: list[Listing] = []
         for row in rows:
-            url = row.get("job_url") or ""
+            # pandas fills missing cells with NaN floats, and NaN is
+            # truthy, so `row.get("x") or ""` leaks floats into the
+            # Listing and crashes normalization downstream. _str() coerces
+            # every text field to a clean string first.
+            url = _str(row.get("job_url"))
             if not url or url in seen:
                 continue
             seen.add(url)
-            interval = row.get("interval") or ""
+            interval = _str(row.get("interval"))
             salary_min = _annualize(_num(row.get("min_amount")), interval)
             salary_max = _annualize(_num(row.get("max_amount")), interval)
             salary_raw = ""
             if salary_min or salary_max:
-                salary_raw = (f"{row.get('min_amount')}-{row.get('max_amount')} "
-                              f"{row.get('currency') or 'USD'} {interval}").strip()
-            loc = row.get("location") or ""
-            title = row.get("title") or ""
-            arrangement = ("remote" if row.get("is_remote")
-                           else detect_arrangement(str(loc), title))
-            site = row.get("site") or self.name
+                salary_raw = (f"{_str(row.get('min_amount'))}-"
+                              f"{_str(row.get('max_amount'))} "
+                              f"{_str(row.get('currency')) or 'USD'} "
+                              f"{interval}").strip()
+            loc = _str(row.get("location"))
+            title = _str(row.get("title"))
+            # NaN is truthy, so test the value explicitly, not its bool
+            is_remote = row.get("is_remote") is True
+            arrangement = ("remote" if is_remote
+                           else detect_arrangement(loc, title))
+            site = _str(row.get("site")) or self.name
             tags = []
-            if row.get("job_type"):
+            job_type = _str(row.get("job_type"))
+            if job_type:
                 tags += [t.strip().replace("fulltime", "full-time")
                                  .replace("parttime", "part-time")
-                         for t in str(row["job_type"]).split(",")
-                         if t.strip()]
-            if row.get("is_remote"):
+                         for t in job_type.split(",") if t.strip()]
+            if is_remote:
                 tags.append("Remote")
-            if row.get("company_industry"):
-                tags.append(str(row["company_industry"]))
+            industry = _str(row.get("company_industry"))
+            if industry:
+                tags.append(industry)
             # the direct employer link (often an ATS URL) rides along as
             # a mirror: dedup prefers it and discovery harvests the slug
             alt_urls = []
-            direct = row.get("job_url_direct")
-            if direct and isinstance(direct, str) and direct != url:
+            direct = _str(row.get("job_url_direct"))
+            if direct and direct != url:
                 alt_urls.append(direct)
+            posted = _str(row.get("date_posted"))
             out.append(Listing(
-                company=row.get("company") or "",
+                company=_str(row.get("company")),
                 title=title,
-                description=row.get("description") or "",
+                description=_str(row.get("description")),
                 url=url,
                 source=f"{self.name}:{site}",
-                location=str(loc),
+                location=loc,
                 arrangement=arrangement,
                 salary_min=salary_min,
                 salary_max=salary_max,
-                salary_currency=row.get("currency") or "USD",
+                salary_currency=_str(row.get("currency")) or "USD",
                 salary_raw=salary_raw,
-                posted_at=str(row["date_posted"]) if row.get("date_posted") else None,
+                posted_at=posted or None,
                 tags=tags,
                 alt_urls=alt_urls,
             ))
@@ -164,3 +174,14 @@ def _num(v):
     except (TypeError, ValueError):
         return None
     return None if math.isnan(f) else f
+
+
+def _str(v) -> str:
+    """Coerce a pandas cell to a clean string. NaN floats (missing
+    values) and None become "" — crucially, NaN is truthy, so the
+    naive `v or ""` idiom would leak the float through."""
+    if v is None:
+        return ""
+    if isinstance(v, float) and math.isnan(v):
+        return ""
+    return str(v).strip()

@@ -200,6 +200,33 @@ def test_jobspy_circuit_breaker():
     print("jobspy circuit breaker OK")
 
 
+def test_jobspy_nan_rows():
+    """Regression: pandas NaN floats in missing cells must not leak into
+    Listings (NaN is truthy, so `x or ''` was passing floats through and
+    crashing normalize_listing downstream — killing whole 500-row runs)."""
+    from jobscout.sources.jobspy_source import JobSpyAdapter
+    from jobscout.normalize import normalize_listing
+    nan = float("nan")
+    rows = [{
+        "job_url": "https://indeed.example/1", "title": "Data Engineer",
+        "company": "Acme",
+        # every optional text field missing → NaN from pandas
+        "description": nan, "location": nan, "job_type": nan,
+        "company_industry": nan, "currency": nan, "interval": nan,
+        "date_posted": nan, "job_url_direct": nan, "site": "indeed",
+        "min_amount": nan, "max_amount": nan, "is_remote": nan,
+    }]
+    listings = JobSpyAdapter.__new__(JobSpyAdapter)._to_listings(rows, set())
+    assert len(listings) == 1
+    l = listings[0]
+    assert l.description == "" and l.location == "" and l.tags == []
+    assert l.salary_min is None and l.posted_at is None
+    assert isinstance(l.description, str)
+    # the real test: it must survive normalization without throwing
+    normalize_listing(l)
+    print("jobspy NaN rows OK")
+
+
 def test_dashboard_filters_search_pagination():
     from jobscout.dashboard import DashboardServer, PAGE_SIZE
     path = _tmp_db()
@@ -335,5 +362,6 @@ test_estimated_salary_tag_and_format()
 test_cli_wiring()
 test_cover_letter_plumbing()
 test_jobspy_circuit_breaker()
+test_jobspy_nan_rows()
 test_dashboard_filters_search_pagination()
 print("ALL POLISH TESTS PASSED")
