@@ -102,6 +102,11 @@ def run_collect(db: Database, profile: Profile,
         try:
             listings = adapter.fetch(query, companies)
             result.fetched = len(listings)
+            # matching-listings-per-company, for crawl-yield scheduling
+            per_company: dict[str, int] = {}
+            for lst in listings:
+                key = normalize_company(lst.company)
+                per_company[key] = per_company.get(key, 0) + 1
             for listing in listings:
                 if not listing.url:
                     continue
@@ -132,15 +137,22 @@ def run_collect(db: Database, profile: Profile,
                     result.refreshed += 1
             if name in ATS_SOURCES:
                 result.closed = _sweep_closed(db, adapter, name, companies)
-                # board health: a slug missing from board_urls means its
-                # fetch failed (404/dead); three strikes disables it
                 for co in companies:
+                    fetched_ok = co["slug"] in adapter.board_urls
+                    # board health: a slug missing from board_urls means
+                    # its fetch failed (404/dead); three strikes disables it
                     disabled = db.record_board_result(
-                        name, co["slug"], co["slug"] in adapter.board_urls)
+                        name, co["slug"], fetched_ok)
                     if disabled:
                         print(f"  note: {name}:{co['slug']} failed 3 "
                               "collects in a row - disabled "
                               "(jobscout companies enable to revive)")
+                    elif fetched_ok:
+                        # record how many matching listings it produced so
+                        # scheduling can prioritize fruitful boards
+                        yielded = per_company.get(
+                            normalize_company(co.get("name") or co["slug"]), 0)
+                        db.record_crawl_yield(name, co["slug"], yielded)
         except Exception as e:  # noqa: BLE001 — one source must not kill the run
             result.error = f"{type(e).__name__}: {e}"
             traceback.print_exc()

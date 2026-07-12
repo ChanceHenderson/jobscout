@@ -27,6 +27,16 @@ from .sources.base import PoliteSession
 
 WIKIDATA_API = "https://www.wikidata.org/w/api.php"
 
+# staffing agencies / consultancies rarely run their own ATS board and
+# tend to have no public size/age data — used to skip them when probing
+# slugs from seen company names. Deliberately narrow (clear staffing
+# signals only), so real tech firms with "Technologies"/"Systems" in the
+# name aren't excluded.
+_AGENCY_RE = re.compile(
+    r"\b(staffing|recruit(ing|ment|ers)|consult(ing|ants|ancy)|"
+    r"talent\s|resourc(es|ing)|placements?|manpower|workforce|"
+    r"it\s+services|professional\s+services)\b", re.I)
+
 # a search hit must look like a business before we trust its claims
 _COMPANY_DESC = re.compile(
     r"compan|corporat|business|enterprise|startup|firm|software|"

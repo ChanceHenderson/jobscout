@@ -73,9 +73,22 @@ CREATE TABLE IF NOT EXISTS companies (
     name TEXT DEFAULT '',
     active INTEGER DEFAULT 1,         -- 0 = skip when crawling
     fail_count INTEGER DEFAULT 0,     -- consecutive failed board fetches
+    discovered_via TEXT DEFAULT '',   -- aggregator | commoncrawl | probe | seed | manual
+    last_crawled TEXT DEFAULT '',     -- ISO ts of the last collect that hit this board
+    last_yield INTEGER DEFAULT -1,    -- matching listings the last crawl produced (-1 = never)
     added_at TEXT NOT NULL,
     UNIQUE(ats, slug)
 );
+
+-- slug guesses already checked against the public API, so probing never
+-- retries a dead guess. alive=1 rows are also registered in companies.
+CREATE TABLE IF NOT EXISTS probe_cache (
+    ats TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    alive INTEGER NOT NULL,
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (ats, slug)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS applications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,6 +187,12 @@ class Database:
             if col not in run_cols:
                 self.conn.execute(
                     f"ALTER TABLE runs ADD COLUMN {col} INTEGER DEFAULT 0")
+        for col, decl in (("discovered_via", "TEXT DEFAULT ''"),
+                          ("last_crawled", "TEXT DEFAULT ''"),
+                          ("last_yield", "INTEGER DEFAULT -1")):
+            if col not in co_cols:
+                self.conn.execute(
+                    f"ALTER TABLE companies ADD COLUMN {col} {decl}")
         # seen_urls backfill: DBs from before the cache existed know their
         # stored listings (and mirror URLs) so collect won't re-process them
         seen_empty = self.conn.execute(
@@ -520,19 +539,44 @@ class Database:
 
     # ---------- companies (ATS crawl registry) ----------
 
-    def add_company(self, ats: str, slug: str, name: str = "") -> bool:
+    def add_company(self, ats: str, slug: str, name: str = "",
+                    discovered_via: str = "manual") -> bool:
         """Register a company board. Returns False if already present."""
         try:
             self.conn.execute(
-                "INSERT INTO companies (ats, slug, name, added_at) "
-                "VALUES (?, ?, ?, ?)",
-                (ats, slug.strip(), name,
+                "INSERT INTO companies (ats, slug, name, discovered_via, "
+                "added_at) VALUES (?, ?, ?, ?, ?)",
+                (ats, slug.strip(), name, discovered_via,
                  datetime.now(timezone.utc).isoformat()),
             )
             self.conn.commit()
             return True
         except sqlite3.IntegrityError:
             return False
+
+    def record_crawl_yield(self, ats: str, slug: str, yielded: int) -> None:
+        """Note how many matching listings a board produced this crawl,
+        so scheduling can prioritize fruitful boards later."""
+        self.conn.execute(
+            "UPDATE companies SET last_crawled=?, last_yield=? "
+            "WHERE ats=? AND slug=?",
+            (datetime.now(timezone.utc).isoformat(), yielded, ats, slug))
+        self.conn.commit()
+
+    def probe_seen(self, ats: str, slug: str) -> Optional[bool]:
+        """True/False if this slug was already probed, else None."""
+        row = self.conn.execute(
+            "SELECT alive FROM probe_cache WHERE ats=? AND slug=?",
+            (ats, slug)).fetchone()
+        return None if row is None else bool(row["alive"])
+
+    def record_probe(self, ats: str, slug: str, alive: bool) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO probe_cache (ats, slug, alive, "
+            "checked_at) VALUES (?, ?, ?, ?)",
+            (ats, slug, 1 if alive else 0,
+             datetime.now(timezone.utc).isoformat()))
+        self.conn.commit()
 
     def companies(self, ats: Optional[str] = None,
                   active_only: bool = True) -> list[dict]:

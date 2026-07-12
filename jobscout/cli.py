@@ -127,6 +127,32 @@ def cmd_profile(args: argparse.Namespace) -> int:
     return 1
 
 
+def _probe_name_source(db, args) -> list[str]:
+    """Company names for slug-probing, from --file, --known, or --seed."""
+    names: list[str] = []
+    if args.file and Path(args.file).exists():
+        names += [ln.strip() for ln in
+                  Path(args.file).read_text(encoding="utf-8").splitlines()
+                  if ln.strip() and not ln.startswith("#")]
+    if args.known:
+        # companies we've already seen listings from, minus obvious
+        # staffing agencies (they don't run their own ATS boards)
+        from .companyinfo import _AGENCY_RE  # noqa: PLC0415
+        seen = {l.company for l in db.all_listings() if l.company.strip()}
+        names += [c for c in seen if not _AGENCY_RE.search(c)]
+    if args.seed:
+        from .seed_companies import SEED_COMPANIES
+        names += SEED_COMPANIES
+    # dedupe preserving order
+    out, seen_set = [], set()
+    for n in names:
+        k = n.lower().strip()
+        if k not in seen_set:
+            seen_set.add(k)
+            out.append(n)
+    return out
+
+
 def cmd_companies(args: argparse.Namespace) -> int:
     from .sources import ATS_SOURCES
     with Database(args.db) as db:
@@ -210,6 +236,38 @@ def cmd_companies(args: argparse.Namespace) -> int:
                     print(f"discovered {ats}:{slug}")
             print(f"{len(found)} new boards registered from stored listing "
                   "URLs (crawled on the next collect).")
+            return 0
+
+        if args.action == "harvest":
+            from .discovery import harvest_all
+            ats_types = ([args.ats] if args.ats else
+                         ["greenhouse", "lever", "ashby", "smartrecruiters"])
+            print(f"Harvesting Common Crawl for {', '.join(ats_types)} "
+                  f"(scanning {args.indexes} recent index(es); this is a "
+                  "large download and can take a few minutes)…")
+            report = harvest_all(db, ats_types, indexes=args.indexes,
+                                 validate=args.validate)
+            print(report.summary())
+            return 0
+
+        if args.action == "probe":
+            from .discovery import probe_names
+            names = _probe_name_source(db, args)
+            if not names:
+                print("No names to probe. Use: jobscout companies probe "
+                      "--file names.txt | --known | --seed")
+                return 1
+            ats_types = tuple([args.ats] if args.ats else
+                              ["greenhouse", "lever", "ashby",
+                               "smartrecruiters"])
+            print(f"Probing {len(names)} company names against "
+                  f"{', '.join(ats_types)} public board APIs…")
+
+            def found(ats, slug, name):
+                print(f"  live: {ats}:{slug}  ({name})", flush=True)
+
+            report = probe_names(db, names, ats_types, on_find=found)
+            print(report.summary())
             return 0
 
         if args.action in ("disable", "enable"):
@@ -763,7 +821,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp = sub.add_parser("companies", help="ATS boards to crawl")
     p_comp.add_argument("action",
                         choices=["add", "import", "list", "discover",
-                                 "facts", "disable", "enable"])
+                                 "harvest", "probe", "facts", "disable",
+                                 "enable"])
     p_comp.add_argument("ats", nargs="?", default="",
                         help="greenhouse | lever | ashby | smartrecruiters")
     p_comp.add_argument("slug", nargs="?", default="",
@@ -773,6 +832,19 @@ def build_parser() -> argparse.ArgumentParser:
                         help="facts: skip the local-LLM fallback")
     p_comp.add_argument("--limit", type=int, default=0,
                         help="facts: max companies to look up this run")
+    p_comp.add_argument("--indexes", type=int, default=2,
+                        help="harvest: how many recent Common Crawl indexes "
+                             "to scan")
+    p_comp.add_argument("--validate", action="store_true",
+                        help="harvest: probe each new slug live before "
+                             "registering (slower, no dead boards)")
+    p_comp.add_argument("--file", default="",
+                        help="probe: newline-separated company names")
+    p_comp.add_argument("--known", action="store_true",
+                        help="probe: names of companies already seen in "
+                             "listings (skips staffing agencies)")
+    p_comp.add_argument("--seed", action="store_true",
+                        help="probe: the bundled cold-start company seed")
     p_comp.set_defaults(func=cmd_companies)
 
     p_run = sub.add_parser(

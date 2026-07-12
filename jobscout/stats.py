@@ -126,6 +126,19 @@ def build_report(db: Database) -> str:
     reg = ", ".join(f"{k} {v}" for k, v in sorted(by_ats.items())) or "none"
     lines.append(f"  {len(active)} active boards ({reg}), "
                  f"{len(companies) - len(active)} disabled")
+    # how the dragnet found them, and how many have paid off
+    by_via: dict[str, int] = {}
+    for c in companies:
+        by_via[c.get("discovered_via") or "manual"] = \
+            by_via.get(c.get("discovered_via") or "manual", 0) + 1
+    if by_via:
+        lines.append("  discovered via: " + ", ".join(
+            f"{k} {v}" for k, v in sorted(by_via.items(), key=lambda kv: -kv[1])))
+    crawled = [c for c in companies if (c.get("last_yield") or -1) >= 0]
+    if crawled:
+        fruitful = sum(1 for c in crawled if c["last_yield"] > 0)
+        lines.append(f"  crawled at least once: {len(crawled)} "
+                     f"({fruitful} produced matching listings last time)")
     facts = db.all_company_facts()
     with_data = sum(1 for f in facts.values() if f.get("source") != "none")
     lines.append(f"  company facts cached: {len(facts)} "
