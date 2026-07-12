@@ -538,6 +538,13 @@ def cmd_apply(args: argparse.Namespace) -> int:
             print(f"No listing {args.listing_id}")
             return 1
 
+        from .autofill import preferred_apply_url
+        best_url = preferred_apply_url(listing)
+        if best_url != listing.url:
+            print(f"Applying at the direct posting instead of the "
+                  f"aggregator: {best_url}")
+            listing.url = best_url  # session-only; the DB row is unchanged
+
         kind = args.resume or listing.resume or suggest_resume(listing)
         rpath = resume_path(kind)
         if not rpath.exists():

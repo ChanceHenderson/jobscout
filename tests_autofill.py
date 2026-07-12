@@ -311,6 +311,75 @@ def test_manual_ats_mode():
     print("manual ats OK")
 
 
+def test_preferred_apply_url():
+    from jobscout.autofill import preferred_apply_url
+    # aggregator canonical with a direct ATS mirror → apply at the ATS
+    agg = L(url="https://www.adzuna.com/land/ad/123?se=T",
+            alt_urls=["https://indeed.example/j/9",
+                      "https://boards.greenhouse.io/acme/jobs/1"])
+    assert preferred_apply_url(agg) == \
+        "https://boards.greenhouse.io/acme/jobs/1"
+    # already-direct URLs stay put
+    direct = L(url="https://jobs.lever.co/acme/uuid",
+               alt_urls=["https://www.adzuna.com/land/ad/5"])
+    assert preferred_apply_url(direct) == "https://jobs.lever.co/acme/uuid"
+    # nothing better known → unchanged
+    assert preferred_apply_url(L(url="https://x.example/1")) == \
+        "https://x.example/1"
+    print("preferred_apply_url OK")
+
+
+def test_password_hard_rule():
+    from jobscout.autofill import classify_field, FormField
+    a, _, d = classify_field(FormField("Password", "password"), PROFILE)
+    assert a == "needs_you" and "never automated" in d
+    # even an unlabeled password field is refused, not skipped silently
+    a, _, _ = classify_field(FormField("", "password"), PROFILE)
+    assert a == "needs_you"
+    print("password hard rule OK")
+
+
+def test_interstitial_chain():
+    try:
+        import playwright  # noqa: F401
+    except ImportError:
+        print("interstitial chain SKIPPED (playwright not installed)")
+        return
+    from jobscout.autofill import FormFiller
+    tmp = Path(tempfile.mkdtemp())
+    # names carry 'adzuna' so the file:// URLs resemble the real flow
+    (tmp / "adzuna_form.html").write_text(
+        '<html><body><form>'
+        '<label for="fn">First Name</label><input id="fn" type="text">'
+        '<label for="pw">Password</label><input id="pw" type="password">'
+        '<button type="submit">Apply for this job</button>'
+        '</form></body></html>', encoding="utf-8")
+    (tmp / "adzuna_step2.html").write_text(
+        '<html><body><p>Want alerts?</p>'
+        f'<a href="{(tmp / "adzuna_form.html").as_uri()}">'
+        'No thanks, take me to the job</a></body></html>',
+        encoding="utf-8")
+    (tmp / "adzuna_listing.html").write_text(
+        '<html><body><h1>Data Engineer</h1>'
+        '<input placeholder="Search jobs">'
+        f'<a href="{(tmp / "adzuna_step2.html").as_uri()}">'
+        'Apply for this job</a></body></html>', encoding="utf-8")
+    resume = tmp / "r.pdf"; resume.write_bytes(b"%PDF")
+
+    listing = L(url=(tmp / "adzuna_listing.html").as_uri())
+    filler = FormFiller(PROFILE, listing, resume, llm=None, headless=True)
+    report = filler.run(keep_open=False)
+    by_label = {f.label: f for f in report.fields}
+    # it clicked through both interstitials and filled the real form
+    assert by_label["First Name"].action == "filled"
+    # the password field was refused, and the in-form submit button
+    # matching "Apply for this job" was never clicked (we'd have lost
+    # the form entirely)
+    assert by_label["Password"].action == "needs_you"
+    assert "never automated" in by_label["Password"].detail
+    print("interstitial chain OK")
+
+
 def test_typography():
     from jobscout.autofill import enforce_typography as t
     assert t("I build data—and love it—daily") == \
@@ -417,6 +486,9 @@ test_suggest_resume()
 test_application_mode()
 test_classify_field()
 test_best_option()
+test_preferred_apply_url()
+test_password_hard_rule()
+test_interstitial_chain()
 test_typography()
 test_custom_answers_reuse()
 test_form_filler_end_to_end()

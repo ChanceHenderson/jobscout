@@ -103,10 +103,19 @@ code-editor-themed PDF; each listing gets a suggested pick). The local
 LLM interprets fields the matcher doesn't recognize and can draft
 "why us?" answers when `auto_motivation` is on (always flagged for
 review). Hard rules: **it never clicks submit**, never ticks consent
-boxes, never touches CAPTCHAs, and never creates accounts —
-account-walled ATSes (Workday, ADP, iCIMS, Taleo…) open for manual
-filling. Long-form behavioral questions are always left to you and
-listed on the Submitted tab.
+boxes, never touches CAPTCHAs, never creates accounts, and **never
+types, stores, or reads back passwords** — account-walled ATSes
+(Workday, ADP, iCIMS, Taleo…) open for manual filling. Long-form
+behavioral questions are always left to you and listed on the
+Submitted tab.
+
+The apply browser keeps a persistent local profile
+(`browser_profile/`, gitignored): sign into a job board yourself once
+in that window and the session survives future applies. Aggregator
+interstitials ("Apply for this job" → "No thanks, take me to the
+job") are clicked through automatically — navigation only, never
+anything inside a form — and when a listing has a direct ATS mirror,
+the apply happens there instead of through the aggregator.
 
 ### Adzuna credentials
 The Adzuna source uses their official free API — register at

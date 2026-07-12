@@ -4,6 +4,7 @@ secrets.json
 # personal application data
 job_search.csv
 cover_letters/
+browser_profile/
 
 # machine-local tool settings
 .claude/settings.local.json

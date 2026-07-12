@@ -77,6 +77,19 @@ def application_mode(url: str) -> str:
     return "manual" if _MANUAL_ATS.search(url) else "auto"
 
 
+def preferred_apply_url(listing: Listing) -> str:
+    """Apply at the direct ATS posting when we know one — aggregator
+    redirects (Adzuna) add interstitials and often a login wall that the
+    canonical ATS form doesn't have."""
+    from .discovery import discover_ats  # noqa: PLC0415
+    if discover_ats(listing.url) is not None:
+        return listing.url
+    for alt in listing.alt_urls:
+        if discover_ats(alt) is not None:
+            return alt
+    return listing.url
+
+
 # ---------- field model ----------
 
 @dataclass
@@ -304,6 +317,10 @@ def classify_field(f: FormField, profile: Profile,
                    ) -> tuple[str, str, str]:
     """→ (action, value, detail). action: fill | needs_you | skip | llm."""
     label = f.label.strip()
+    if f.kind == "password":
+        return ("needs_you", "",
+                "password — never automated; sign in yourself (this "
+                "browser profile remembers the session)")
     if not label:
         return "skip", "", "unlabeled"
     if f.kind == "checkbox" or _CONSENT_RE.search(label):
@@ -650,6 +667,9 @@ class FormFiller:
                             fields.append(grp)
                         grp.options.append(self._label_for(frame, el))
                         grp.handle.append(el)
+                    elif itype == "password":
+                        fields.append(FormField(label, "password", [],
+                                                el, frame))
                     elif itype == "checkbox":
                         fields.append(FormField(label, "checkbox", [],
                                                 el, frame))
@@ -714,7 +734,9 @@ class FormFiller:
         captured: dict[str, str] = {}
         for f in self._collect_fields(page):
             label = f.label.strip()
-            if label not in flagged or f.kind in ("file", "checkbox"):
+            # passwords are NEVER read back, whatever was flagged
+            if label not in flagged or f.kind in ("file", "checkbox",
+                                                  "password"):
                 continue
             if _LONGFORM_RE.search(label) or _MOTIVATION_RE.search(label) \
                     or _CONSENT_RE.search(label):
@@ -849,6 +871,46 @@ class FormFiller:
             report.fields.append(FieldReport(
                 f.label, "needs_you", f"couldn't fill: {type(e).__name__}"))
 
+    # texts that gate the real application page behind clicks. These are
+    # NAVIGATION, not submission — the loop below only ever runs before
+    # any form fields exist on the page.
+    _INTERSTITIALS = [r"apply for this job", r"no thanks|take me to the job",
+                      r"continue to application"]
+
+    def _click_interstitials(self, context, page):
+        """Aggregator listing pages (Adzuna especially) hide the actual
+        application behind 'Apply for this job' -> 'No thanks, take me to
+        the job'. Click through, following a new tab when one opens."""
+        for pattern in self._INTERSTITIALS:
+            clicked = False
+            for role in ("link", "button"):
+                loc = page.get_by_role(
+                    role, name=re.compile(pattern, re.I)).first
+                try:
+                    if not loc.is_visible():
+                        continue
+                    # navigation only: a matching element inside a <form>
+                    # could be a submit control — never click those
+                    if loc.evaluate(
+                            "e => e.type === 'submit' || !!e.closest('form')"):
+                        continue
+                    pages_before = list(context.pages)
+                    loc.click()
+                    page.wait_for_timeout(1800)
+                    new = [pg for pg in context.pages
+                           if pg not in pages_before]
+                    if new:  # opened the employer page in a new tab
+                        page = new[-1]
+                        page.wait_for_load_state("domcontentloaded")
+                        page.wait_for_timeout(1500)
+                    clicked = True
+                    break
+                except Exception:  # noqa: BLE001 — not there, move on
+                    continue
+            if not clicked and pattern == self._INTERSTITIALS[0]:
+                break  # no entry button at all — already on the form page
+        return page
+
     def run(self, keep_open: bool = True) -> ApplyReport:
         report = ApplyReport(self.listing.listing_id or 0, self.listing.url,
                              mode=application_mode(self.listing.url),
@@ -860,11 +922,26 @@ class FormFiller:
             # real browser (standard UA); we do NOT mask automation.
             launch_kw = dict(headless=self.headless,
                              args=["--start-maximized"])
-            try:
-                browser = p.chromium.launch(channel="chrome", **launch_kw)
-            except Exception:  # noqa: BLE001 — Chrome not installed
-                browser = p.chromium.launch(**launch_kw)
-            context = browser.new_context(no_viewport=True)
+            browser = None
+            if self.headless:  # tests: ephemeral, no profile writes
+                try:
+                    browser = p.chromium.launch(channel="chrome",
+                                                **launch_kw)
+                except Exception:  # noqa: BLE001 — Chrome not installed
+                    browser = p.chromium.launch(**launch_kw)
+                context = browser.new_context(no_viewport=True)
+            else:
+                # a persistent local profile: log into job boards ONCE by
+                # hand and the session cookie survives future applies.
+                # Credentials themselves are never typed or stored by us.
+                profile_dir = str(Path("browser_profile").absolute())
+                try:
+                    context = p.chromium.launch_persistent_context(
+                        profile_dir, channel="chrome", no_viewport=True,
+                        **launch_kw)
+                except Exception:  # noqa: BLE001 — Chrome not installed
+                    context = p.chromium.launch_persistent_context(
+                        profile_dir, no_viewport=True, **launch_kw)
             # fail fast: a widget that refuses input should become a
             # needs-you line in seconds, not a 30s-per-field stall
             context.set_default_timeout(5000)
@@ -873,6 +950,7 @@ class FormFiller:
                 page.goto(self.listing.url, wait_until="domcontentloaded",
                           timeout=45000)
                 page.wait_for_timeout(2500)
+                page = self._click_interstitials(context, page)
 
                 if report.mode == "manual":
                     report.fields.append(FieldReport(
