@@ -22,3 +22,6 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+
+# apply failure diagnostics (screenshots/DOM)
+diagnostics/

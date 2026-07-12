@@ -120,6 +120,8 @@ class ApplyReport:
     # question -> answer the user typed by hand before closing the
     # browser; saved to the profile for future applications
     captured: dict[str, str] = field(default_factory=dict)
+    captcha: bool = False        # a bot-wall was detected (never solved)
+    diagnostics: str = ""        # basename of saved screenshot/DOM, if any
     error: str = ""
 
     @property
@@ -146,10 +148,14 @@ class ApplyReport:
         """Compact form stored on the application row for the dashboard."""
         filled = sum(1 for f in self.fields if f.action == "filled")
         s = f"autofill: {filled} filled ({self.mode}, resume {self.resume_used})"
+        if self.captcha:
+            s += " | CAPTCHA — complete by hand"
         if self.attention:
             s += " | NEEDS YOU: " + "; ".join(self.attention[:12])
         if self.error:
             s += f" | error: {self.error}"
+        if self.diagnostics:
+            s += f" | diag: diagnostics/{self.diagnostics}.png"
         return s
 
 
@@ -986,6 +992,49 @@ class FormFiller:
             f"{self.APPLICATION_WAIT_S // 60} min — nothing was filled"))
         return None
 
+    # markers of a CAPTCHA / bot-wall. We NEVER solve these — detect,
+    # stop filling, and hand the page to the human (policy: no
+    # countermeasure evasion of any kind).
+    _CAPTCHA_JS = """() => {
+        const has = sel => !!document.querySelector(sel);
+        if (has('iframe[src*="recaptcha"]') || has('.g-recaptcha')
+            || has('iframe[src*="hcaptcha"]') || has('.h-captcha')
+            || has('iframe[src*="turnstile"]')
+            || has('#px-captcha') || has('[data-captcha]')) return true;
+        const t = (document.body ? document.body.innerText : '').toLowerCase();
+        return t.includes('verify you are human')
+            || t.includes('are you a robot')
+            || t.includes('complete the captcha')
+            || (t.includes('checking your browser') && t.includes('cloudflare'));
+    }"""
+
+    def _has_captcha(self, page) -> bool:
+        try:
+            return bool(page.evaluate(self._CAPTCHA_JS))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _save_diagnostics(self, page, report: ApplyReport, stage: str) -> None:
+        """On failure/CAPTCHA, drop a screenshot + DOM snapshot into
+        diagnostics/ so the user can see next week why this one failed."""
+        try:
+            import time as _t  # noqa: PLC0415
+            d = Path("diagnostics")
+            d.mkdir(exist_ok=True)
+            base = f"{report.listing_id}_{stage}_{int(_t.time())}"
+            try:
+                page.screenshot(path=str(d / f"{base}.png"), full_page=True)
+            except Exception:  # noqa: BLE001 — headless/detached page
+                pass
+            try:
+                (d / f"{base}.html").write_text(page.content(),
+                                                encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
+            report.diagnostics = base
+        except Exception:  # noqa: BLE001 — diagnostics are never critical
+            pass
+
     def run(self, keep_open: bool = True) -> ApplyReport:
         report = ApplyReport(self.listing.listing_id or 0, self.listing.url,
                              mode=application_mode(self.listing.url),
@@ -1028,6 +1077,14 @@ class FormFiller:
                 page = self._click_interstitials(context, page)
 
                 fillable = True
+                if self._has_captcha(page):
+                    report.captcha = True
+                    report.fields.append(FieldReport(
+                        "CAPTCHA / bot-wall", "needs_you",
+                        "detected — never auto-solved; complete it yourself, "
+                        "then fill/submit by hand"))
+                    self._save_diagnostics(page, report, "captcha")
+                    fillable = False
                 if report.mode == "auto" and not self.headless \
                         and "adzuna" in self.listing.url.lower():
                     found = self._await_application_page(context, report)
@@ -1065,6 +1122,10 @@ class FormFiller:
                         self._fill_one(f, report)
             except Exception as e:  # noqa: BLE001
                 report.error = f"{type(e).__name__}: {e}"
+                try:
+                    self._save_diagnostics(page, report, "error")
+                except Exception:  # noqa: BLE001
+                    pass
             if keep_open and not self.headless:
                 print(report.summary())
                 print("\nBrowser stays open — review, finish the '!' "

@@ -468,6 +468,68 @@ def test_answer_harvesting():
     print("answer harvesting OK")
 
 
+def test_duplicate_application_guard():
+    from jobscout.applications import duplicate_application
+    fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
+    db = Database(path)
+    lid, _ = db.upsert_listing(L(company="Acme Inc",
+                                 title="Senior Data Engineer",
+                                 url="https://x.example/applied"))
+    db.add_application(lid, "2026-07-01", status="submitted")
+    try:
+        # same company (normalized) + fuzzy-equal title on a different
+        # listing → flagged as duplicate
+        dup = duplicate_application(db, L(
+            company="Acme", title="Senior Data Engineer ",
+            url="https://y.example/other", listing_id=999))
+        assert dup is not None and dup["listing_id"] == lid
+        # different role at same company → not a duplicate
+        assert duplicate_application(db, L(
+            company="Acme", title="Product Manager",
+            url="https://y.example/pm", listing_id=998)) is None
+        # different company, same title → not a duplicate
+        assert duplicate_application(db, L(
+            company="Globex", title="Senior Data Engineer",
+            url="https://y.example/g", listing_id=997)) is None
+    finally:
+        db.close(); os.unlink(path)
+    print("duplicate application guard OK")
+
+
+def test_captcha_detection_and_diagnostics():
+    try:
+        from jobscout.autofill import FormFiller
+        import playwright  # noqa: F401
+    except ImportError:
+        print("captcha detection SKIPPED (playwright not installed)")
+        return
+    tmp = Path(tempfile.mkdtemp())
+    # a page that presents a recaptcha widget and no real form
+    (tmp / "captcha.html").write_text(
+        '<html><body><h1>Verify you are human</h1>'
+        '<div class="g-recaptcha" data-sitekey="x"></div>'
+        '</body></html>', encoding="utf-8")
+    resume = tmp / "r.pdf"; resume.write_bytes(b"%PDF")
+    listing = L(url=(tmp / "captcha.html").as_uri())
+    # run from a temp cwd so diagnostics/ lands there, not the repo
+    prev = os.getcwd()
+    os.chdir(tmp)
+    try:
+        filler = FormFiller(PROFILE, listing, resume, llm=None,
+                            headless=True)
+        report = filler.run(keep_open=False)
+        assert report.captcha is True
+        # it did NOT try to fill anything, and flagged the wall
+        assert any(f.label.startswith("CAPTCHA") for f in report.fields)
+        assert "CAPTCHA" in report.notes()
+        # a diagnostic snapshot was written
+        assert report.diagnostics
+        assert (tmp / "diagnostics" / f"{report.diagnostics}.html").exists()
+    finally:
+        os.chdir(prev)
+    print("captcha detection + diagnostics OK")
+
+
 def test_dashboard_apply_endpoint():
     from jobscout.dashboard import DashboardServer
     fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
@@ -526,5 +588,7 @@ test_custom_answers_reuse()
 test_form_filler_end_to_end()
 test_answer_harvesting()
 test_manual_ats_mode()
+test_duplicate_application_guard()
+test_captcha_detection_and_diagnostics()
 test_dashboard_apply_endpoint()
 print("ALL AUTOFILL TESTS PASSED")

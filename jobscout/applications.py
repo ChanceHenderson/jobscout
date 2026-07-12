@@ -41,6 +41,25 @@ _STATUS_RANK = {"applied": 0, "response": 1, "screen": 2, "interview": 3,
                 "offer": 4, "rejection": 5}
 
 
+def duplicate_application(db: Database, listing: Listing) -> Optional[dict]:
+    """An existing application to the same company + near-identical title,
+    so the pipeline can hard-block re-applying (mis-sent duplicates read
+    badly to employers). Matches on normalized company + fuzzy title."""
+    from rapidfuzz import fuzz  # noqa: PLC0415
+    from .normalize import normalize_company  # noqa: PLC0415
+    target_co = normalize_company(listing.company)
+    target_title = listing.title.lower().strip()
+    for app in db.applications():
+        if app["listing_id"] == listing.listing_id:
+            return app       # literally this listing already tracked
+        if normalize_company(app.get("company", "")) != target_co:
+            continue
+        if fuzz.token_sort_ratio(
+                app.get("title", "").lower(), target_title) >= 88:
+            return app
+    return None
+
+
 def parse_date(raw: str) -> str:
     """Best-effort → ISO date string; unparseable values return ''. """
     raw = (raw or "").strip()
