@@ -95,6 +95,17 @@ CREATE TABLE IF NOT EXISTS application_events (
     note TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS company_facts (
+    company_norm TEXT PRIMARY KEY,    -- normalize_company() key
+    display_name TEXT DEFAULT '',
+    founded TEXT DEFAULT '',          -- year, e.g. "2012"
+    employees INTEGER,                -- approximate headcount
+    employees_asof TEXT DEFAULT '',   -- year the count refers to
+    source TEXT DEFAULT '',           -- wikidata | llm | wikidata+llm | none
+    notes TEXT DEFAULT '',            -- reputation/turnover notes (marked)
+    fetched_at TEXT NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS seen_urls (
     url TEXT PRIMARY KEY,
     first_seen TEXT NOT NULL
@@ -413,6 +424,30 @@ class Database:
             "SELECT * FROM applications WHERE listing_id=?", (listing_id,)
         ).fetchone()
         return dict(row) if row else None
+
+    # ---------- company facts ----------
+
+    def get_company_facts(self, company_norm: str) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT * FROM company_facts WHERE company_norm=?",
+            (company_norm,)).fetchone()
+        return dict(row) if row else None
+
+    def save_company_facts(self, company_norm: str, display_name: str = "",
+                           founded: str = "", employees: Optional[int] = None,
+                           employees_asof: str = "", source: str = "",
+                           notes: str = "") -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO company_facts (company_norm, "
+            "display_name, founded, employees, employees_asof, source, "
+            "notes, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (company_norm, display_name, founded, employees, employees_asof,
+             source, notes, datetime.now(timezone.utc).isoformat()))
+        self.conn.commit()
+
+    def all_company_facts(self) -> dict[str, dict]:
+        return {r["company_norm"]: dict(r) for r in
+                self.conn.execute("SELECT * FROM company_facts")}
 
     # ---------- seen-URL cache ----------
 

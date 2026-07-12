@@ -72,12 +72,21 @@ def _profile_block(profile: Profile) -> str:
     return "\n".join(lines)
 
 
-def build_prompt(profile: Profile, listing: Listing) -> str:
+def build_prompt(profile: Profile, listing: Listing,
+                 facts: dict | None = None) -> str:
     comp = listing.salary_raw or (
         f"{listing.salary_min or '?'}-{listing.salary_max or '?'} "
         f"{listing.salary_currency}"
         if (listing.salary_min or listing.salary_max) else "not listed")
     tags = ", ".join(listing.tags) if listing.tags else "(none)"
+    company_line = f"Company: {listing.company}"
+    if facts:
+        from .companyinfo import facts_line
+        fl = facts_line(facts)
+        if fl:
+            company_line += f" ({fl})"
+        if facts.get("notes"):
+            company_line += f"\nCompany reputation note: {facts['notes']}"
     return f"""You are a careful job-search assistant scoring one listing \
 for one candidate.
 
@@ -85,7 +94,7 @@ CANDIDATE
 {_profile_block(profile)}
 
 LISTING
-Company: {listing.company}
+{company_line}
 Title: {listing.title}
 Location: {listing.location or 'unknown'}
 Work arrangement: {listing.arrangement.upper()} — this comes from the \
@@ -173,8 +182,11 @@ def judge_listings(db: Database, profile: Profile, client: OllamaClient,
             continue
         picked.append(l)
 
+    from .normalize import normalize_company
     for l in picked:
-        verdict = client.chat_json(build_prompt(profile, l), JUDGE_SCHEMA)
+        facts = db.get_company_facts(normalize_company(l.company))
+        verdict = client.chat_json(build_prompt(profile, l, facts),
+                                   JUDGE_SCHEMA)
         fit = max(0.0, min(1.0, float(verdict["fit_score"])))
         # blend against the pure mechanical score, stable across re-judging
         mech = l.score_breakdown.get("mech", l.score)

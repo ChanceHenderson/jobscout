@@ -71,6 +71,16 @@ so run `jobscout learn` afterwards.
 The database is created as `./jobscout.db` (override with `--db path`).
 Profiles are versioned — every save keeps history.
 
+### Company facts
+Each company in the pipeline gets a one-time trustworthiness lookup:
+founded year and approximate headcount from Wikidata, with the local
+LLM filling gaps and adding stability notes (layoffs, churn
+reputation) from its training data — always marked `[unverified]`.
+Shown on dashboard cards, given to the judge as context, fetched
+automatically during `jobscout run`, and backfillable with
+`jobscout companies facts`. Honest limitation: no free structured
+source for employee turnover exists; the notes are best-effort.
+
 ### Local LLM (judge + learn)
 `jobscout judge` and the LLM half of `jobscout learn` use Ollama at
 `http://127.0.0.1:11434` with `qwen3:14b` (override in `secrets.json`

@@ -178,6 +178,30 @@ def cmd_companies(args: argparse.Namespace) -> int:
                 print(f"{r['ats']:16s} {r['slug']}{label}{flag}")
             return 0
 
+        if args.action == "facts":
+            from .companyinfo import enrich_missing, facts_line
+            from .llm import OllamaClient
+            client = None
+            if not args.no_llm:
+                client = OllamaClient()
+                if not client.available():
+                    print("Ollama offline — Wikidata only (no reputation "
+                          "notes).")
+                    client = None
+
+            def show(name, facts):
+                line = facts_line(facts) or "nothing found"
+                print(f"  {name[:40]:40s} {line}", flush=True)
+                if facts.get("notes"):
+                    print(f"    ! {facts['notes'][:100]}")
+
+            print("Looking up company facts (Wikidata"
+                  + (" + local LLM" if client else "") + ")…")
+            report = enrich_missing(
+                db, client, limit=args.limit or None, on_each=show)
+            print(report.summary())
+            return 0
+
         if args.action == "discover":
             from .discovery import discover_from_stored
             found = discover_from_stored(db)
@@ -234,6 +258,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("=== collect ===")
         report = run_collect(db, profile, sources, max_results=args.limit)
         print(report.summary())
+
+        print("\n=== company facts ===")
+        from .companyinfo import enrich_missing
+        facts_client = OllamaClient()
+        e_report = enrich_missing(
+            db, facts_client if facts_client.available() else None)
+        print(e_report.summary())
 
         print("\n=== score ===")
         embedder = None
@@ -703,12 +734,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp = sub.add_parser("companies", help="ATS boards to crawl")
     p_comp.add_argument("action",
                         choices=["add", "import", "list", "discover",
-                                 "disable", "enable"])
+                                 "facts", "disable", "enable"])
     p_comp.add_argument("ats", nargs="?", default="",
                         help="greenhouse | lever | ashby | smartrecruiters")
     p_comp.add_argument("slug", nargs="?", default="",
                         help="board slug (or file path for import)")
     p_comp.add_argument("--name", default="", help="display name")
+    p_comp.add_argument("--no-llm", action="store_true",
+                        help="facts: skip the local-LLM fallback")
+    p_comp.add_argument("--limit", type=int, default=0,
+                        help="facts: max companies to look up this run")
     p_comp.set_defaults(func=cmd_companies)
 
     p_run = sub.add_parser(

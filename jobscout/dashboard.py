@@ -128,6 +128,12 @@ async function applyTo(id) {
 """
 
 
+def _facts_html(facts: dict | None) -> str:
+    from .companyinfo import facts_line
+    line = facts_line(facts)
+    return f" · {html.escape(line)}" if line else ""
+
+
 def _fmt_comp(l: Listing) -> str:
     est = "salary-estimated" in l.tags
     if l.salary_min and l.salary_max:
@@ -153,7 +159,8 @@ def _fmt_breakdown(bd: dict) -> str:
     return " · ".join(parts)
 
 
-def _render_card(l: Listing, app_note: str = "") -> str:
+def _render_card(l: Listing, app_note: str = "",
+                 facts: dict | None = None) -> str:
     e = html.escape
     score = f"{l.score:.2f}" if l.score is not None else "—"
     score_cls = "hi" if (l.score or 0) >= 0.7 else ("lo" if (l.score or 0) < 0.4 else "")
@@ -171,6 +178,11 @@ def _render_card(l: Listing, app_note: str = "") -> str:
         links = " · ".join(f'<a href="{e(u)}" target="_blank">mirror {i+1}</a>'
                            for i, u in enumerate(l.alt_urls))
         alts = f'<div class="alts">also posted at: {links}</div>'
+
+    # company reputation notes (unverified) show as a warning line
+    facts_note = ""
+    if facts and facts.get("notes"):
+        facts_note = f'<div class="warn">⚠ {e(facts["notes"])}</div>'
 
     # dealbreaker/filter flags stay red; the LLM's overall take is neutral
     rationale = ""
@@ -212,9 +224,10 @@ def _render_card(l: Listing, app_note: str = "") -> str:
     <span class="badge {e(l.arrangement)}">{e(l.arrangement)}</span>
   </div>
   <div class="meta">{e(l.location or "location unknown")} · {e(_fmt_comp(l))}
-    · via {e(l.source)}{" · posted " + e(l.posted_at[:10]) if l.posted_at else ""}</div>
+    · via {e(l.source)}{" · posted " + e(l.posted_at[:10]) if l.posted_at else ""}{_facts_html(facts)}</div>
   {breakdown}
   {pills}
+  {facts_note}
   {rationale}
   {note_html}
   {verdict}
@@ -325,8 +338,12 @@ def _render_page(db: Database, params: dict) -> str:
     if tab == "submitted":
         notes = {a["listing_id"]: a["notes"] or ""
                  for a in db.applications()}
-    cards = "\n".join(_render_card(l, notes.get(l.listing_id, ""))
-                      for l in page_rows) if page_rows else \
+    from .normalize import normalize_company
+    all_facts = db.all_company_facts()
+    cards = "\n".join(
+        _render_card(l, notes.get(l.listing_id, ""),
+                     all_facts.get(normalize_company(l.company)))
+        for l in page_rows) if page_rows else \
         '<div class="empty">Nothing here. Run <code>jobscout collect</code>' \
         ' and <code>jobscout score</code>.</div>'
 
