@@ -1077,14 +1077,6 @@ class FormFiller:
                 page = self._click_interstitials(context, page)
 
                 fillable = True
-                if self._has_captcha(page):
-                    report.captcha = True
-                    report.fields.append(FieldReport(
-                        "CAPTCHA / bot-wall", "needs_you",
-                        "detected — never auto-solved; complete it yourself, "
-                        "then fill/submit by hand"))
-                    self._save_diagnostics(page, report, "captcha")
-                    fillable = False
                 if report.mode == "auto" and not self.headless \
                         and "adzuna" in self.listing.url.lower():
                     found = self._await_application_page(context, report)

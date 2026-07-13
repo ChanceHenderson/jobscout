@@ -496,38 +496,36 @@ def test_duplicate_application_guard():
     print("duplicate application guard OK")
 
 
-def test_captcha_detection_and_diagnostics():
+def test_captcha_present_still_fills():
+    """A CAPTCHA on the page must NOT stop the filler from doing the
+    fields it can — the human solves the CAPTCHA at submit time. (We
+    still never solve/submit it ourselves.)"""
     try:
         from jobscout.autofill import FormFiller
         import playwright  # noqa: F401
     except ImportError:
-        print("captcha detection SKIPPED (playwright not installed)")
+        print("captcha-present fill SKIPPED (playwright not installed)")
         return
     tmp = Path(tempfile.mkdtemp())
-    # a page that presents a recaptcha widget and no real form
-    (tmp / "captcha.html").write_text(
-        '<html><body><h1>Verify you are human</h1>'
+    # a real fillable form that ALSO carries a recaptcha widget
+    (tmp / "form.html").write_text(
+        '<html><body>'
+        '<label for="fn">First Name</label><input id="fn" type="text">'
+        '<label for="em">Email Address</label><input id="em" type="email">'
         '<div class="g-recaptcha" data-sitekey="x"></div>'
         '</body></html>', encoding="utf-8")
     resume = tmp / "r.pdf"; resume.write_bytes(b"%PDF")
-    listing = L(url=(tmp / "captcha.html").as_uri())
-    # run from a temp cwd so diagnostics/ lands there, not the repo
-    prev = os.getcwd()
-    os.chdir(tmp)
-    try:
-        filler = FormFiller(PROFILE, listing, resume, llm=None,
-                            headless=True)
-        report = filler.run(keep_open=False)
-        assert report.captcha is True
-        # it did NOT try to fill anything, and flagged the wall
-        assert any(f.label.startswith("CAPTCHA") for f in report.fields)
-        assert "CAPTCHA" in report.notes()
-        # a diagnostic snapshot was written
-        assert report.diagnostics
-        assert (tmp / "diagnostics" / f"{report.diagnostics}.html").exists()
-    finally:
-        os.chdir(prev)
-    print("captcha detection + diagnostics OK")
+    listing = L(url=(tmp / "form.html").as_uri())
+    filler = FormFiller(PROFILE, listing, resume, llm=None, headless=True)
+    report = filler.run(keep_open=False)
+    by_label = {f.label: f for f in report.fields}
+    # the answerable fields were filled despite the CAPTCHA being present
+    assert by_label["First Name"].action == "filled"
+    assert by_label["First Name"].detail == "Chance"
+    assert by_label["Email Address"].detail == "chance@example.com"
+    # the run was not aborted by CAPTCHA presence
+    assert not report.captcha
+    print("captcha present still fills OK")
 
 
 def test_dashboard_apply_endpoint():
@@ -589,6 +587,6 @@ test_form_filler_end_to_end()
 test_answer_harvesting()
 test_manual_ats_mode()
 test_duplicate_application_guard()
-test_captcha_detection_and_diagnostics()
+test_captcha_present_still_fills()
 test_dashboard_apply_endpoint()
 print("ALL AUTOFILL TESTS PASSED")

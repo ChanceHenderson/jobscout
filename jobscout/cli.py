@@ -624,18 +624,6 @@ def cmd_apply(args: argparse.Namespace) -> int:
             print(f"No listing {args.listing_id}")
             return 1
 
-        # hard-block duplicate applications to the same company/role —
-        # a mis-sent duplicate reads badly to an employer
-        from .applications import duplicate_application
-        dup = duplicate_application(db, listing)
-        if dup is not None and not args.force:
-            print(f"Already applied to {dup['company']} — {dup['title']} "
-                  f"(status: {dup['status']}, applied {dup['applied_at'] or '?'}"
-                  f", listing {dup['listing_id']}).")
-            print("Refusing to re-apply. Use --force if this is genuinely a "
-                  "different role.")
-            return 1
-
         from .autofill import preferred_apply_url
         best_url = preferred_apply_url(listing)
         if best_url != listing.url:
