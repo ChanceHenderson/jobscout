@@ -786,6 +786,12 @@ class FormFiller:
 
     def _fill_one(self, f: FormField, report: ApplyReport) -> None:
         action, value, detail = classify_field(f, self.profile, self.listing)
+        # a JS city autocomplete needs "City, ST" to disambiguate (there
+        # are many Pittsfords); a plain text field wants just the city
+        if action == "fill" and detail == "city" and f.kind == "combobox":
+            state = self.profile.applicant.get("state", "").strip()
+            if state and state.lower() not in value.lower():
+                value = f"{value}, {state}"
 
         if action == "llm":
             if self.llm is None:
@@ -890,9 +896,30 @@ class FormFiller:
                         f.label, "needs_you",
                         f"no dropdown option matched '{value}'"))
                     return
-                opt_els[texts.index(opt)].click()
-                f.frame.wait_for_timeout(200)
-                report.fields.append(FieldReport(f.label, "filled", opt))
+                el = opt_els[texts.index(opt)]
+                try:
+                    el.scroll_into_view_if_needed(timeout=1000)
+                except Exception:  # noqa: BLE001
+                    pass
+                clicked = False
+                for how in ("click", "enter"):
+                    try:
+                        if how == "click":
+                            el.click(timeout=1500)
+                        else:
+                            # react-select commits the highlighted option
+                            f.handle.press("Enter")
+                        f.frame.wait_for_timeout(250)
+                        # list collapsed (no visible options) = it took
+                        if not any(o.is_visible() for o in
+                                   f.frame.query_selector_all('[role="option"]')):
+                            clicked = True
+                            break
+                    except Exception:  # noqa: BLE001 — stale, try next way
+                        continue
+                report.fields.append(FieldReport(
+                    f.label, "filled" if clicked else "needs_you",
+                    opt if clicked else f"couldn't confirm '{opt}' selected"))
             elif f.kind == "radio":
                 opt = best_option(f.options, value)
                 if opt is None:
