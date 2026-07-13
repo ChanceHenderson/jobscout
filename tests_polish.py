@@ -200,6 +200,51 @@ def test_jobspy_circuit_breaker():
     print("jobspy circuit breaker OK")
 
 
+def test_source_unavailable_skip_and_optin():
+    """A source that can't run (missing creds/deps) is skipped cleanly,
+    not crashed; opt-in sources are excluded from a default collect but
+    run when named explicitly."""
+    from jobscout import collect as collect_mod
+    from jobscout.sources.base import SourceAdapter, SourceUnavailable
+    from jobscout.models import Profile
+
+    class NoCreds(SourceAdapter):
+        name = "nocreds"
+        def fetch(self, query, companies=()):
+            raise SourceUnavailable("no api key")
+
+    class Expensive(SourceAdapter):
+        name = "expensive"
+        opt_in = True
+        def fetch(self, query, companies=()):
+            return []
+
+    path = _tmp_db()
+    with Database(path) as db:
+        db.save_profile(Profile(search_terms=["data engineer"]))
+        orig = dict(collect_mod.ADAPTERS)
+        collect_mod.ADAPTERS.clear()
+        collect_mod.ADAPTERS.update({"nocreds": NoCreds,
+                                     "expensive": Expensive})
+        try:
+            # default collect: opt-in 'expensive' excluded, 'nocreds' runs
+            # and is skipped cleanly (no exception escapes)
+            rep = collect_mod.run_collect(db, db.load_profile())
+            names = {r.source for r in rep.results}
+            assert names == {"nocreds"}          # expensive excluded
+            nc = next(r for r in rep.results if r.source == "nocreds")
+            assert nc.error.startswith("skipped:")
+            # explicit --source runs the opt-in one
+            rep2 = collect_mod.run_collect(db, db.load_profile(),
+                                           sources=["expensive"])
+            assert {r.source for r in rep2.results} == {"expensive"}
+        finally:
+            collect_mod.ADAPTERS.clear()
+            collect_mod.ADAPTERS.update(orig)
+    os.unlink(path)
+    print("source unavailable skip + opt-in OK")
+
+
 def test_jobspy_nan_rows():
     """Regression: pandas NaN floats in missing cells must not leak into
     Listings (NaN is truthy, so `x or ''` was passing floats through and
@@ -363,5 +408,6 @@ test_cli_wiring()
 test_cover_letter_plumbing()
 test_jobspy_circuit_breaker()
 test_jobspy_nan_rows()
+test_source_unavailable_skip_and_optin()
 test_dashboard_filters_search_pagination()
 print("ALL POLISH TESTS PASSED")

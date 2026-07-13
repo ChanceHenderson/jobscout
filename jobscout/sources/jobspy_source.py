@@ -26,7 +26,8 @@ from typing import Iterable
 
 from ..config import get_secret
 from ..models import Listing
-from .base import SearchQuery, SourceAdapter, detect_arrangement
+from .base import (SearchQuery, SourceAdapter, SourceUnavailable,
+                   detect_arrangement)
 
 DEFAULT_SITES = "indeed,google,zip_recruiter,linkedin"
 
@@ -57,8 +58,9 @@ class JobSpyAdapter(SourceAdapter):
         try:
             from jobspy import scrape_jobs
         except ImportError as e:
-            raise RuntimeError(
-                "python-jobspy not installed — pip install -e .[collect]") from e
+            raise SourceUnavailable(
+                "python-jobspy not installed — pip install -e .[collect]"
+            ) from e
 
         location = query.locations[0] if query.locations else "USA"
         hours_old = (query.max_age_days * 24 if query.max_age_days

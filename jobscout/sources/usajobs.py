@@ -16,7 +16,7 @@ from typing import Iterable
 
 from ..config import get_secret
 from ..models import Listing
-from .base import SearchQuery, SourceAdapter, strip_html
+from .base import (SearchQuery, SourceAdapter, SourceUnavailable, strip_html)
 
 SEARCH_URL = "https://data.usajobs.gov/api/search"
 PAGE_SIZE = 50
@@ -37,9 +37,9 @@ class USAJobsAdapter(SourceAdapter):
     def fetch(self, query: SearchQuery,
               companies: Iterable[dict] = ()) -> list[Listing]:
         if not self.email or not self.api_key:
-            raise RuntimeError(
-                "USAJobs credentials missing: set the usajobs section of "
-                "secrets.json (free key at "
+            raise SourceUnavailable(
+                "USAJobs credentials not set (usajobs section of "
+                "secrets.json; free key at "
                 "https://developer.usajobs.gov/apirequest/)")
         out: list[Listing] = []
         seen: set[str] = set()

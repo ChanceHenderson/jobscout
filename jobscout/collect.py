@@ -19,7 +19,7 @@ from .models import Profile
 from .normalize import (canonical_url_key, hard_filter_reason,
                         normalize_company, normalize_listing)
 from .sources import ADAPTERS, ATS_SOURCES
-from .sources.base import PoliteSession, SearchQuery
+from .sources.base import PoliteSession, SearchQuery, SourceUnavailable
 
 
 @dataclass
@@ -93,9 +93,12 @@ def run_collect(db: Database, profile: Profile,
     index = DedupIndex(db.all_listings())
     discoverer = Discoverer(db)
 
-    # ATS sources first so the canonical posting is usually already stored
-    # when its aggregator mirrors arrive
-    ordered = sorted(sources or list(ADAPTERS),
+    # default set excludes opt-in sources (slow local-LLM parsing); they
+    # run only when named explicitly via `sources`. ATS sources first so
+    # the canonical posting is usually already stored when its aggregator
+    # mirrors arrive.
+    default_sources = [n for n, a in ADAPTERS.items() if not a.opt_in]
+    ordered = sorted(sources or default_sources,
                      key=lambda n: source_priority(n))
     for name in ordered:
         if name not in ADAPTERS:
@@ -174,6 +177,11 @@ def run_collect(db: Database, profile: Profile,
                         yielded = per_company.get(
                             normalize_company(co.get("name") or slug), 0)
                         db.record_crawl_yield(name, slug, yielded)
+        except SourceUnavailable as e:
+            # not a crash — missing creds or an optional dependency; skip
+            # cleanly with a one-line note, no traceback
+            result.error = f"skipped: {e}"
+            print(f"  {name}: skipped ({e})", flush=True)
         except Exception as e:  # noqa: BLE001 — one source must not kill the run
             result.error = f"{type(e).__name__}: {e}"
             traceback.print_exc()

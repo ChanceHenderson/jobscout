@@ -18,7 +18,7 @@ from typing import Iterable, Optional
 
 from ..llm import OllamaClient, OllamaError
 from ..models import Listing
-from .base import SearchQuery, SourceAdapter, strip_html
+from .base import (SearchQuery, SourceAdapter, SourceUnavailable, strip_html)
 
 ALGOLIA_SEARCH = "https://hn.algolia.com/api/v1/search_by_date"
 ALGOLIA_ITEM = "https://hn.algolia.com/api/v1/items/{id}"
@@ -43,6 +43,9 @@ _URL_RE = re.compile(r"https?://[^\s\"'<>)]+")
 
 class HackerNewsAdapter(SourceAdapter):
     name = "hackernews"
+    # LLM-parses hundreds of free-text posts — slow. Opt in explicitly
+    # (--source hackernews); not part of a default collect.
+    opt_in = True
 
     def __init__(self, http=None, client: Optional[OllamaClient] = None):
         super().__init__(http)
@@ -59,7 +62,7 @@ class HackerNewsAdapter(SourceAdapter):
               companies: Iterable[dict] = ()) -> list[Listing]:
         client = self._client or OllamaClient()
         if not client.available():
-            raise RuntimeError(
+            raise SourceUnavailable(
                 "Hacker News parsing needs Ollama (local LLM) — start it "
                 "or drop 'hackernews' from your sources")
         thread_id = self._thread_id()

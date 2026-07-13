@@ -114,9 +114,20 @@ class PoliteSession:
         return resp.text if resp is not None else None
 
 
+class SourceUnavailable(RuntimeError):
+    """A source can't run in this environment — missing credentials or an
+    optional dependency, not a crash. collect skips it cleanly (no
+    traceback) and moves on. Subclasses RuntimeError so callers that
+    already `except RuntimeError` keep working."""
+
+
 class SourceAdapter(ABC):
     """One job source. `companies` is only consulted by ATS adapters."""
     name: str = "base"
+    # opt-in sources are expensive/slow (e.g. local-LLM parsing) and are
+    # skipped by a default all-sources collect — run them with an explicit
+    # --source. Keeps `jobscout run` from silently doing minutes of work.
+    opt_in: bool = False
 
     def __init__(self, http: Optional[PoliteSession] = None):
         self.http = http or PoliteSession()

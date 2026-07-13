@@ -11,7 +11,8 @@ from typing import Iterable
 
 from ..config import get_secret
 from ..models import Listing
-from .base import SearchQuery, SourceAdapter, detect_arrangement, strip_html
+from .base import (SearchQuery, SourceAdapter, SourceUnavailable,
+                   detect_arrangement, strip_html)
 
 SEARCH_URL = "https://api.adzuna.com/v1/api/jobs/{country}/search/{page}"
 PAGE_SIZE = 50
@@ -30,9 +31,9 @@ class AdzunaAdapter(SourceAdapter):
     def fetch(self, query: SearchQuery,
               companies: Iterable[dict] = ()) -> list[Listing]:
         if not self.app_id or not self.app_key:
-            raise RuntimeError(
-                "Adzuna credentials missing: fill in the adzuna section of "
-                "secrets.json (free keys at https://developer.adzuna.com/)")
+            raise SourceUnavailable(
+                "Adzuna credentials not set (adzuna section of "
+                "secrets.json; free keys at https://developer.adzuna.com/)")
         out: list[Listing] = []
         seen: set[str] = set()
         where = query.locations[0] if query.locations else ""
