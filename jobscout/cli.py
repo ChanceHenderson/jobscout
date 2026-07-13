@@ -624,12 +624,16 @@ def cmd_apply(args: argparse.Namespace) -> int:
             print(f"No listing {args.listing_id}")
             return 1
 
-        from .autofill import preferred_apply_url
-        best_url = preferred_apply_url(listing)
-        if best_url != listing.url:
-            print(f"Applying at the direct posting instead of the "
-                  f"aggregator: {best_url}")
-            listing.url = best_url  # session-only; the DB row is unchanged
+        if args.url and args.url in (listing.url, *listing.alt_urls):
+            listing.url = args.url  # user picked a specific mirror
+            print(f"Applying via chosen mirror: {args.url}")
+        else:
+            from .autofill import preferred_apply_url
+            best_url = preferred_apply_url(listing)
+            if best_url != listing.url:
+                print(f"Applying at the direct posting instead of the "
+                      f"aggregator: {best_url}")
+                listing.url = best_url  # session-only; DB row unchanged
 
         kind = args.resume or listing.resume or suggest_resume(listing)
         rpath = resume_path(kind)
@@ -951,6 +955,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--no-wait", action="store_true",
                          help="don't hold the process open until the "
                               "browser closes")
+    p_apply.add_argument("--url", default="",
+                         help="apply via this specific mirror (must be the "
+                              "listing's url or one of its alt_urls)")
     p_apply.add_argument("--force", action="store_true",
                          help="apply even if a duplicate application to "
                               "this company/role is already tracked")

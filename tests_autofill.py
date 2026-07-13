@@ -533,12 +533,14 @@ def test_dashboard_apply_endpoint():
     fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
     db = Database(path)
     db.save_profile(PROFILE)
-    lid, _ = db.upsert_listing(L(url="https://x.example/int"))
+    lid, _ = db.upsert_listing(L(
+        url="https://boards.greenhouse.io/acme/1",
+        alt_urls=["https://www.indeed.com/j/9"]))
     db.set_status(lid, "interested")
 
     launched = []
     server = DashboardServer(db, port=0)
-    server.launch_apply = lambda dbp, i: launched.append((dbp, i))
+    server.launch_apply = lambda dbp, i, url="": launched.append((dbp, i, url))
     base = f"http://127.0.0.1:{server.server_address[1]}"
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
@@ -554,14 +556,22 @@ def test_dashboard_apply_endpoint():
                 return e.code
 
         assert post({"listing_id": lid}) == 200
-        assert launched == [(path, lid)]
+        assert launched[-1] == (path, lid, "")
+        # a chosen mirror is passed through; a bogus one is ignored
+        assert post({"listing_id": lid,
+                     "url": "https://www.indeed.com/j/9"}) == 200
+        assert launched[-1] == (path, lid, "https://www.indeed.com/j/9")
+        assert post({"listing_id": lid, "url": "https://evil.example/x"}) == 200
+        assert launched[-1] == (path, lid, "")   # not a mirror → dropped
         assert post({"listing_id": 424242}) == 404
         assert post({}) == 400
 
-        # interested cards carry the Apply button; others don't
+        # interested cards carry the Apply button + a mirror picker
         with urllib.request.urlopen(base + "/?show=interested") as r:
             page = r.read().decode()
         assert f'onclick="applyTo({lid})"' in page
+        assert f'id="url-{lid}"' in page
+        assert ">Greenhouse (primary)<" in page and ">Indeed<" in page
         assert "Submitted (0)" in page
 
         # profile without applicant data → 409 with pointer

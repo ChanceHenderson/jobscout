@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -110,10 +111,13 @@ async function fb(id, verdict) {
 async function applyTo(id) {
   const btn = document.getElementById('apply-' + id);
   btn.disabled = true; btn.textContent = 'Opening browser…';
+  const sel = document.getElementById('url-' + id);
+  const body = {listing_id: id};
+  if (sel) body.url = sel.value;
   const resp = await fetch('/apply', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({listing_id: id})
+    body: JSON.stringify(body)
   });
   if (resp.ok) {
     const el = document.getElementById('card-' + id);
@@ -126,6 +130,31 @@ async function applyTo(id) {
   }
 }
 """
+
+
+_SOURCE_LABELS = [
+    ("boards.greenhouse.io", "Greenhouse"), ("greenhouse.io", "Greenhouse"),
+    ("lever.co", "Lever"), ("ashbyhq.com", "Ashby"),
+    ("smartrecruiters.com", "SmartRecruiters"), ("indeed.", "Indeed"),
+    ("linkedin.", "LinkedIn"), ("adzuna.", "Adzuna"),
+    ("ziprecruiter.", "ZipRecruiter"), ("glassdoor.", "Glassdoor"),
+    ("dice.", "Dice"), ("remoteok.", "RemoteOK"),
+    ("weworkremotely.", "WeWorkRemotely"), ("remotive.", "Remotive"),
+    ("usajobs.", "USAJobs"), ("news.ycombinator.", "HackerNews"),
+    ("myworkdayjobs.", "Workday"), ("icims.", "iCIMS"),
+    ("paylocity.", "Paylocity"), ("google.", "Google"),
+    ("bamboohr.", "BambooHR"), ("jobvite.", "Jobvite"),
+]
+
+
+def source_label(url: str) -> str:
+    """Short human name for a listing/mirror URL (host-based)."""
+    u = (url or "").lower()
+    for needle, name in _SOURCE_LABELS:
+        if needle in u:
+            return name
+    m = re.search(r"https?://(?:www\.)?([^./]+)\.", u)
+    return m.group(1).capitalize() if m else "link"
 
 
 def _facts_html(facts: dict | None) -> str:
@@ -214,7 +243,16 @@ def _render_card(l: Listing, app_note: str = "",
 
     apply_btn = ""
     if l.status == "interested":
-        apply_btn = (f'<button class="yes" id="apply-{l.listing_id}" '
+        picker = ""
+        if l.alt_urls:
+            # canonical first, then each mirror, labeled by source
+            opts = [(l.url, source_label(l.url) + " (primary)")]
+            opts += [(u, source_label(u)) for u in l.alt_urls]
+            picker = (f'<select id="url-{l.listing_id}">' + "".join(
+                f'<option value="{e(u)}">{e(lbl)}</option>'
+                for u, lbl in opts) + "</select>")
+        apply_btn = (picker +
+                     f'<button class="yes" id="apply-{l.listing_id}" '
                      f'onclick="applyTo({l.listing_id})">🚀 Apply</button>')
     return f"""
 <div class="card" id="card-{l.listing_id}">
@@ -367,7 +405,7 @@ first</small></h1>
 </body></html>"""
 
 
-def _launch_apply(db_path: str, listing_id: int) -> None:
+def _launch_apply(db_path: str, listing_id: int, url: str = "") -> None:
     """Spawn `jobscout apply` detached so filling (browser + LLM, tens of
     seconds) never blocks the single-threaded dashboard. The subprocess
     owns the browser window and updates the application notes when done."""
@@ -376,10 +414,11 @@ def _launch_apply(db_path: str, listing_id: int) -> None:
     flags = 0
     if sys.platform == "win32":
         flags = subprocess.CREATE_NEW_CONSOLE  # visible progress + report
-    subprocess.Popen(
-        [sys.executable, "-m", "jobscout.cli", "--db", db_path,
-         "apply", str(listing_id)],
-        creationflags=flags)
+    cmd = [sys.executable, "-m", "jobscout.cli", "--db", db_path,
+           "apply", str(listing_id)]
+    if url:
+        cmd += ["--url", url]
+    subprocess.Popen(cmd, creationflags=flags)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -459,6 +498,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
             listing_id = int(body["listing_id"])
+            chosen = body.get("url") or ""
         except (ValueError, KeyError, json.JSONDecodeError):
             self._send(400, '{"error": "bad request"}', "application/json")
             return
@@ -467,6 +507,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if listing is None:
             self._send(404, '{"error": "no such listing"}', "application/json")
             return
+        # only honor a URL that actually belongs to this listing
+        if chosen and chosen not in (listing.url, *listing.alt_urls):
+            chosen = ""
         profile = db.load_profile()
         if profile is None or not profile.applicant:
             self._send(409, '{"error": "no application details on file - '
@@ -475,7 +518,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         # the subprocess records status/feedback/tracking itself; here we
         # only launch it and answer fast
-        self.server.launch_apply(str(db.path), listing_id)
+        self.server.launch_apply(str(db.path), listing_id, chosen)
         self._send(200, '{"ok": true}', "application/json")
 
 
