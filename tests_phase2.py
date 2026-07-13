@@ -51,7 +51,9 @@ def test_helpers():
 
 
 def test_greenhouse():
-    http = FakeHttp({"boards-api.greenhouse.io/v1/boards/acme/jobs": {"jobs": [
+    # greenhouse now fetches board JSON via a thread pool with its own
+    # session, so inject canned data by overriding _board_json (per slug)
+    boards = {"acme": {"jobs": [
         {"title": "Staff Data Engineer", "absolute_url": "https://boards.greenhouse.io/acme/jobs/1",
          "location": {"name": "Remote - US"}, "updated_at": "2026-07-01",
          "departments": [{"name": "Data Platform"}],
@@ -60,15 +62,53 @@ def test_greenhouse():
          "content": "&lt;p&gt;Build &amp;amp; run pipelines&lt;/p&gt;"},
         {"title": "Account Executive", "absolute_url": "https://boards.greenhouse.io/acme/jobs/2",
          "location": {"name": "NYC"}, "content": "sell"},
-    ]}})
-    got = GreenhouseAdapter(http).fetch(QUERY, COMPANIES)
+    ]}}
+    adapter = GreenhouseAdapter(FakeHttp({}))
+    adapter._new_session = lambda: None
+    adapter._board_json = lambda session, slug: (
+        (boards[slug], 200) if slug in boards else (None, 404))
+    got = adapter.fetch(QUERY, COMPANIES)
     assert len(got) == 1, "title filter should drop the AE role"
     l = got[0]
     assert l.company == "Acme" and l.source == "greenhouse"
     assert l.description == "Build & run pipelines"
     assert l.arrangement == "remote"
     assert l.tags == ["Data Platform", "Remote", "Full-Time"]
+    # board_urls populated for closed-detection, as before
+    assert "acme" in adapter.board_urls and len(adapter.board_urls["acme"]) == 2
     print("greenhouse OK")
+
+
+def test_greenhouse_parallel_completeness():
+    """Concurrency must not drop results: every matching job from every
+    reachable board is collected (order may differ); 404s flag dead."""
+    def board(slug, n):
+        return {"jobs": [
+            {"title": f"Data Engineer {slug}{k}",
+             "absolute_url": f"https://boards.greenhouse.io/{slug}/jobs/{k}",
+             "location": {"name": "Remote"}, "content": "x"}
+            for k in range(n)]}
+    live = {f"co{i}": board(f"co{i}", i % 4 + 1) for i in range(40)}
+    dead = {f"dead{i}" for i in range(15)}
+    companies = ([{"slug": s} for s in live] +
+                 [{"slug": s} for s in dead])
+
+    adapter = GreenhouseAdapter(FakeHttp({}))
+    adapter.workers = 12
+    adapter._new_session = lambda: None        # unused by the fake probe
+    adapter._board_json = lambda session, slug: (
+        (live[slug], 200) if slug in live else (None, 404))
+    got = adapter.fetch(SearchQuery(terms=["data engineer"]), companies)
+
+    # exactly the union of every board's jobs, nothing lost or duplicated
+    expected_urls = {j["absolute_url"]
+                     for b in live.values() for j in b["jobs"]}
+    assert {l.url for l in got} == expected_urls
+    assert len(got) == sum(len(b["jobs"]) for b in live.values())
+    # board_urls for all live boards; dead ones flagged for disable
+    assert set(adapter.board_urls) == set(live)
+    assert adapter.dead_boards == dead
+    print("greenhouse parallel completeness OK")
 
 
 def test_lever():
@@ -267,6 +307,7 @@ def test_collect_pipeline():
 
 test_helpers()
 test_greenhouse()
+test_greenhouse_parallel_completeness()
 test_lever()
 test_lever_hourly_annualized()
 test_ashby()
