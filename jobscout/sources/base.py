@@ -55,6 +55,7 @@ class PoliteSession:
         self.session = requests.Session()
         self.session.headers["User-Agent"] = USER_AGENT
         self._last_request: dict[str, float] = {}
+        self._last_status: Optional[int] = None
 
     def _pace(self, url: str) -> None:
         host = url.split("/")[2] if "://" in url else url
@@ -71,8 +72,10 @@ class PoliteSession:
                 resp = self.session.get(url, params=params, timeout=timeout,
                                         headers=headers)
             except requests.RequestException:
+                self._last_status = None
                 time.sleep(BACKOFF_BASE * (2 ** attempt))
                 continue
+            self._last_status = resp.status_code
             if resp.status_code == 200:
                 return resp
             if resp.status_code == 404:
@@ -86,13 +89,23 @@ class PoliteSession:
     def get_json(self, url: str, params: Optional[dict] = None,
                  timeout=DEFAULT_TIMEOUT,
                  headers: Optional[dict] = None) -> Optional[dict | list]:
+        return self.get_json_status(url, params, timeout, headers)[0]
+
+    def get_json_status(self, url: str, params: Optional[dict] = None,
+                        timeout=DEFAULT_TIMEOUT, headers: Optional[dict] = None
+                        ) -> tuple[Optional[dict | list], Optional[int]]:
+        """Like get_json but also reports the HTTP status (or None on a
+        network failure) so callers can tell a definitive 404 from a
+        transient error worth retrying later."""
+        self._last_status = None
         resp = self._get(url, params, timeout, headers)
+        status = self._last_status
         if resp is None:
-            return None
+            return None, status
         try:
-            return resp.json()
+            return resp.json(), status
         except ValueError:
-            return None
+            return None, status
 
     def get_text(self, url: str, params: Optional[dict] = None,
                  timeout=DEFAULT_TIMEOUT) -> Optional[str]:
@@ -112,6 +125,11 @@ class SourceAdapter(ABC):
         # missing from this dict means the fetch failed — no conclusions.
         # collect uses it to notice stored postings that have vanished.
         self.board_urls: dict[str, set[str]] = {}
+        # slugs that returned a definitive 404 (board doesn't exist) this
+        # run — collect disables these immediately rather than after the
+        # 3-strike grace meant for transient failures. Common Crawl
+        # harvested slugs are historical, so many are dead.
+        self.dead_boards: set[str] = set()
 
     @abstractmethod
     def fetch(self, query: SearchQuery,

@@ -208,6 +208,51 @@ def test_crawl_yield_recording():
     print("crawl yield recording OK")
 
 
+def test_dead_board_immediate_disable():
+    """A board that 404s is disabled on first contact, not after 3
+    strikes; a transiently-unreachable board keeps the grace."""
+    from jobscout import collect as collect_mod
+    from jobscout.sources.base import SourceAdapter
+    from jobscout.models import Profile
+    from jobscout.normalize import canonical_url_key
+
+    class FakeGH(SourceAdapter):
+        name = "greenhouse"
+        def fetch(self, query, companies=()):
+            self.board_urls["live"] = {
+                canonical_url_key("https://boards.greenhouse.io/live/jobs/1")}
+            self.dead_boards.add("gone")     # returned 404
+            # 'flaky' is neither live nor dead → transient, keeps grace
+            return [Listing(company="Live Co", title="Data Engineer",
+                            description="Pipelines here at scale.",
+                            url="https://boards.greenhouse.io/live/jobs/1",
+                            source="greenhouse", arrangement="remote")]
+
+    path = _tmp_db()
+    with Database(path) as db:
+        db.save_profile(Profile(search_terms=["data engineer"],
+                                arrangements=["remote", "hybrid", "onsite"]))
+        for slug in ("live", "gone", "flaky"):
+            db.add_company("greenhouse", slug)
+        orig = dict(collect_mod.ADAPTERS)
+        collect_mod.ADAPTERS.clear()
+        collect_mod.ADAPTERS["greenhouse"] = FakeGH
+        try:
+            report = collect_mod.run_collect(db, db.load_profile(),
+                                             sources=["greenhouse"])
+        finally:
+            collect_mod.ADAPTERS.clear()
+            collect_mod.ADAPTERS.update(orig)
+        active = {c["slug"] for c in db.companies()}   # active_only
+        assert "gone" not in active                    # disabled immediately
+        assert "live" in active and "flaky" in active  # both still active
+        allc = {c["slug"]: c for c in db.companies(active_only=False)}
+        assert allc["flaky"]["fail_count"] == 1        # 3-strike grace
+        assert report.results[0].dead_disabled == 1
+    os.unlink(path)
+    print("dead board immediate disable OK")
+
+
 test_crawl_scheduling()
 test_slugs_in_text()
 test_slug_variants()
@@ -215,4 +260,5 @@ test_harvest_common_crawl()
 test_probe_names_with_cache()
 test_probe_slug_shapes()
 test_crawl_yield_recording()
+test_dead_board_immediate_disable()
 print("ALL DISCOVERY TESTS PASSED")

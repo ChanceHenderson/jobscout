@@ -28,13 +28,19 @@ class GreenhouseAdapter(SourceAdapter):
         for i, co in enumerate(companies, 1):
             slug = co["slug"]
             before = len(out)
-            data = self.http.get_json(
+            data, status = self.http.get_json_status(
                 BOARD_URL.format(slug=slug), params={"content": "true"}
             )
             if not data or "jobs" not in data:
-                # progress line even for dead/unreachable boards so the
-                # user can watch a large crawl advance
-                print(f"  #{i}/{total} greenhouse:{slug} — unreachable",
+                # a 404 means the board is gone (Common Crawl slugs are
+                # historical) — flag it for immediate disable; other
+                # failures may be transient and keep the 3-strike grace
+                if status == 404:
+                    self.dead_boards.add(slug)
+                    note = "gone (404)"
+                else:
+                    note = "unreachable"
+                print(f"  #{i}/{total} greenhouse:{slug} — {note}",
                       flush=True)
                 continue
             self.board_urls[slug] = {

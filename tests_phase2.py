@@ -28,6 +28,10 @@ class FakeHttp:
                 return value
         return None
 
+    def get_json_status(self, url, params=None, timeout=30.0, headers=None):
+        data = self.get_json(url, params, timeout)
+        return data, (200 if data is not None else 404)
+
 
 QUERY = SearchQuery(terms=["data engineer"], locations=["US"])
 COMPANIES = [{"ats": "x", "slug": "acme", "name": "Acme", "active": 1}]

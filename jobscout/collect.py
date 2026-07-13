@@ -33,6 +33,7 @@ class SourceResult:
     seen: int = 0         # skipped via the seen-URL cache
     discovered: int = 0   # ATS boards revealed by this source's URLs
     closed: int = 0       # stored postings gone from the company board
+    dead_disabled: int = 0  # boards 404'd and disabled this run
     error: str = ""
 
 
@@ -61,12 +62,16 @@ class CollectReport:
                      f"{total_seen} previously seen")
         total_disc = sum(r.discovered for r in self.results)
         total_closed = sum(r.closed for r in self.results)
+        total_dead = sum(r.dead_disabled for r in self.results)
         if total_disc:
             lines.append(f"Discovered {total_disc} new ATS boards "
                          "(crawled from the next collect on)")
         if total_closed:
             lines.append(f"{total_closed} stored postings no longer on "
                          "their company board -> hidden as closed")
+        if total_dead:
+            lines.append(f"{total_dead} dead boards (404) disabled — "
+                         "they won't be crawled again")
         return "\n".join(lines)
 
 
@@ -146,22 +151,29 @@ def run_collect(db: Database, profile: Profile,
                     result.refreshed += 1
             if name in ATS_SOURCES:
                 result.closed = _sweep_closed(db, adapter, name, companies)
+                dead = getattr(adapter, "dead_boards", set())
                 for co in companies:
-                    fetched_ok = co["slug"] in adapter.board_urls
-                    # board health: a slug missing from board_urls means
-                    # its fetch failed (404/dead); three strikes disables it
-                    disabled = db.record_board_result(
-                        name, co["slug"], fetched_ok)
+                    slug = co["slug"]
+                    # a definitive 404 means the board is gone — disable it
+                    # now instead of wasting two more crawl cycles (Common
+                    # Crawl slugs are historical, so many are dead)
+                    if slug in dead:
+                        db.set_company_active(name, slug, False)
+                        result.dead_disabled += 1
+                        continue
+                    fetched_ok = slug in adapter.board_urls
+                    # transient failures keep the 3-strike grace
+                    disabled = db.record_board_result(name, slug, fetched_ok)
                     if disabled:
-                        print(f"  note: {name}:{co['slug']} failed 3 "
-                              "collects in a row - disabled "
-                              "(jobscout companies enable to revive)")
+                        print(f"  note: {name}:{slug} failed 3 collects in a "
+                              "row - disabled (jobscout companies enable to "
+                              "revive)")
                     elif fetched_ok:
                         # record how many matching listings it produced so
                         # scheduling can prioritize fruitful boards
                         yielded = per_company.get(
-                            normalize_company(co.get("name") or co["slug"]), 0)
-                        db.record_crawl_yield(name, co["slug"], yielded)
+                            normalize_company(co.get("name") or slug), 0)
+                        db.record_crawl_yield(name, slug, yielded)
         except Exception as e:  # noqa: BLE001 — one source must not kill the run
             result.error = f"{type(e).__name__}: {e}"
             traceback.print_exc()
