@@ -993,31 +993,40 @@ class FormFiller:
                 continue
         return None
 
-    def _await_application_page(self, context, report: ApplyReport):
-        """Adzuna flow: after 'No thanks, take me to the job' the user
-        navigates the login/redirect maze by hand; we watch every tab
-        until the application page appears, then take over. Returns the
-        page, or None when it never showed (nothing gets filled)."""
-        print("Adzuna flow: navigate (and log in if needed) until the "
-              "application page appears — I'll start filling the moment "
-              "an 'Application for …' heading shows up. "
-              f"({self.APPLICATION_WAIT_S // 60} min timeout)")
-        deadline = time.monotonic() + self.APPLICATION_WAIT_S
-        while time.monotonic() < deadline:
-            found = self._find_application_page(context)
-            if found is not None:
-                found.wait_for_timeout(800)
-                return found
-            if not context.pages:
-                report.error = ("browser closed before the application "
-                                "page appeared")
-                return None
-            time.sleep(2)
-        report.fields.append(FieldReport(
-            "application page", "needs_you",
-            "no 'Application for …' page appeared within "
-            f"{self.APPLICATION_WAIT_S // 60} min — nothing was filled"))
-        return None
+    def _pick_form_page(self, context):
+        """The open tab with the most fillable fields — Adzuna can redirect
+        to any ATS, so we fill whatever page the user landed on."""
+        best, best_n = None, -1
+        for pg in context.pages:
+            try:
+                n = len(self._collect_fields(pg))
+            except Exception:  # noqa: BLE001 — mid-navigation
+                n = 0
+            if n > best_n:
+                best, best_n = pg, n
+        return best or (context.pages[-1] if context.pages else None)
+
+    def _await_manual_navigation(self, context, report: ApplyReport):
+        """Adzuna flow: after the interstitial clicks, the user navigates
+        the redirect/login maze to the real application page themselves,
+        then presses Enter to signal ready. We then fill whichever open
+        tab has the actual form."""
+        print("\n" + "=" * 60)
+        print("ADZUNA: I clicked through to the job. Now navigate to the "
+              "actual application page yourself (log in / follow redirects "
+              "as needed).")
+        print("When the application form is on screen, press Enter here and "
+              "I'll fill whatever page you landed on.")
+        print("=" * 60)
+        try:
+            input("Press Enter when the application page is ready… ")
+        except EOFError:
+            report.error = "no console to prompt on"
+            return None
+        if not context.pages:
+            report.error = "browser closed before filling"
+            return None
+        return self._pick_form_page(context)
 
     # markers of a CAPTCHA / bot-wall. We NEVER solve these — detect,
     # stop filling, and hand the page to the human (policy: no
@@ -1106,7 +1115,7 @@ class FormFiller:
                 fillable = True
                 if report.mode == "auto" and not self.headless \
                         and "adzuna" in self.listing.url.lower():
-                    found = self._await_application_page(context, report)
+                    found = self._await_manual_navigation(context, report)
                     if found is None:
                         fillable = False
                     else:
