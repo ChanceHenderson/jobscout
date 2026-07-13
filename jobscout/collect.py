@@ -75,11 +75,12 @@ class CollectReport:
         return "\n".join(lines)
 
 
-# max ATS boards to crawl per source per collect. With a large
-# discovered registry, boards are worked through incrementally
-# (never-crawled and high-yield first) instead of all at once — at
-# ~1 req/sec/vendor, an uncapped crawl of thousands would take hours.
-CRAWL_CAP_PER_SOURCE = 200
+# max ATS boards to crawl per source per collect; 0 = no cap (crawl the
+# whole registry). Boards are still ordered never-crawled/high-yield
+# first, so a cap (if set) works through them incrementally. At
+# ~1 req/sec/vendor an uncapped crawl of thousands takes a while — 404s
+# auto-disable as they're hit, so later runs get faster.
+CRAWL_CAP_PER_SOURCE = 0
 
 
 def run_collect(db: Database, profile: Profile,

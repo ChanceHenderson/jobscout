@@ -259,6 +259,46 @@ def probe_names(db: Database, names: Iterable[str],
 
 
 @dataclass
+class PruneReport:
+    checked: int = 0
+    alive: int = 0
+    disabled: int = 0
+
+    def summary(self) -> str:
+        return (f"Reachability: checked {self.checked} boards — "
+                f"{self.alive} alive, {self.disabled} dead and disabled.")
+
+
+def prune_dead_boards(db: Database, ats_types: Optional[Iterable[str]] = None,
+                      http: Optional[PoliteSession] = None,
+                      limit: int = 0, on_each=None) -> PruneReport:
+    """Probe every active board and disable the ones that no longer
+    exist. This is the standalone reachability check — the same probe
+    collect does per board, but without fetching/processing listings, so
+    you can clean the registry up front. ~1 req/sec/vendor."""
+    http = http or PoliteSession()
+    report = PruneReport()
+    boards = [c for c in db.companies(active_only=True)
+              if ats_types is None or c["ats"] in ats_types]
+    total = len(boards)
+    for i, c in enumerate(boards, 1):
+        if limit and report.checked >= limit:
+            break
+        ats, slug = c["ats"], c["slug"]
+        alive = probe_slug(http, ats, slug)
+        db.record_probe(ats, slug, alive)
+        report.checked += 1
+        if alive:
+            report.alive += 1
+        else:
+            db.set_company_active(ats, slug, False)
+            report.disabled += 1
+        if on_each is not None:
+            on_each(i, total, ats, slug, alive)
+    return report
+
+
+@dataclass
 class HarvestReport:
     per_ats: dict = field(default_factory=dict)   # ats -> (found, new)
     total_new: int = 0

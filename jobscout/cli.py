@@ -238,6 +238,23 @@ def cmd_companies(args: argparse.Namespace) -> int:
                   "URLs (crawled on the next collect).")
             return 0
 
+        if args.action == "prune":
+            from .discovery import prune_dead_boards
+            ats_types = [args.ats] if args.ats else None
+            n_active = len([c for c in db.companies(active_only=True)
+                            if ats_types is None or c["ats"] in ats_types])
+            print(f"Checking reachability of {n_active} active boards "
+                  "(~1/sec; dead ones get disabled)…")
+
+            def show(i, total, ats, slug, alive):
+                mark = "ok" if alive else "DEAD — disabled"
+                print(f"  #{i}/{total} {ats}:{slug} — {mark}", flush=True)
+
+            report = prune_dead_boards(db, ats_types, limit=args.limit or 0,
+                                       on_each=show)
+            print(report.summary())
+            return 0
+
         if args.action == "harvest":
             from .discovery import harvest_all
             ats_types = ([args.ats] if args.ats else
@@ -291,7 +308,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
             return 1
         sources = [s.strip() for s in args.source.split(",")] if args.source else None
         report = run_collect(db, profile, sources, max_results=args.limit,
-                             refresh=args.refresh)
+                             refresh=args.refresh,
+                             crawl_cap=args.max_boards)
         print(report.summary())
         return 0
 
@@ -314,7 +332,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             if args.source else None
 
         print("=== collect ===")
-        report = run_collect(db, profile, sources, max_results=args.limit)
+        report = run_collect(db, profile, sources, max_results=args.limit,
+                             crawl_cap=args.max_boards)
         print(report.summary())
 
         print("\n=== company facts ===")
@@ -833,8 +852,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp = sub.add_parser("companies", help="ATS boards to crawl")
     p_comp.add_argument("action",
                         choices=["add", "import", "list", "discover",
-                                 "harvest", "probe", "facts", "disable",
-                                 "enable"])
+                                 "harvest", "probe", "prune", "facts",
+                                 "disable", "enable"])
     p_comp.add_argument("ats", nargs="?", default="",
                         help="greenhouse | lever | ashby | smartrecruiters")
     p_comp.add_argument("slug", nargs="?", default="",
@@ -865,6 +884,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="comma-separated subset of sources")
     p_run.add_argument("--limit", type=int, default=100,
                        help="max results per aggregator search term")
+    p_run.add_argument("--max-boards", type=int, default=0,
+                       help="cap ATS boards crawled per source (0 = no cap, "
+                            "the default; crawls the whole registry)")
     p_run.set_defaults(func=cmd_run)
 
     p_collect = sub.add_parser("collect", help="fetch listings from all sources")
@@ -872,6 +894,9 @@ def build_parser() -> argparse.ArgumentParser:
                            help="comma-separated subset, e.g. greenhouse,adzuna")
     p_collect.add_argument("--limit", type=int, default=100,
                            help="max results per aggregator search term")
+    p_collect.add_argument("--max-boards", type=int, default=0,
+                           help="cap ATS boards crawled per source (0 = no "
+                                "cap, the default)")
     p_collect.add_argument("--refresh", action="store_true",
                            help="re-process previously seen URLs to refresh "
                                 "stored data")

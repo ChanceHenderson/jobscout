@@ -6,7 +6,8 @@ import tempfile
 
 from jobscout.db import Database
 from jobscout.discovery import (harvest_all, probe_names, probe_slug,
-                                slug_variants, slugs_in_text)
+                                prune_dead_boards, slug_variants,
+                                slugs_in_text)
 from jobscout.models import Listing
 
 
@@ -259,6 +260,38 @@ test_slug_variants()
 test_harvest_common_crawl()
 test_probe_names_with_cache()
 test_probe_slug_shapes()
+def test_prune_dead_boards():
+    """Standalone reachability check: probe active boards, disable dead."""
+    path = _tmp_db()
+    with Database(path) as db:
+        db.add_company("greenhouse", "live")
+        db.add_company("greenhouse", "gone")
+        db.add_company("lever", "alsolive")
+        http = FakeHttp(json_map={
+            "boards-api.greenhouse.io/v1/boards/live/jobs": {"jobs": [{"id": 1}]},
+            "api.lever.co/v0/postings/alsolive": [{"id": "a"}],
+            # 'gone' has no canned response → probe_slug returns False
+        })
+        seen = []
+        report = prune_dead_boards(
+            db, http=http, on_each=lambda i, t, a, s, alive: seen.append(
+                (s, alive)))
+        assert report.checked == 3
+        assert report.alive == 2 and report.disabled == 1
+        active = {(c["ats"], c["slug"]) for c in db.companies()}
+        assert ("greenhouse", "gone") not in active   # disabled
+        assert ("greenhouse", "live") in active
+        assert ("lever", "alsolive") in active
+        # dead result cached so it isn't re-probed pointlessly
+        assert db.probe_seen("greenhouse", "gone") is False
+        # ats filter limits the sweep
+        report2 = prune_dead_boards(db, ats_types=["lever"], http=http)
+        assert report2.checked == 1
+    os.unlink(path)
+    print("prune dead boards OK")
+
+
 test_crawl_yield_recording()
 test_dead_board_immediate_disable()
+test_prune_dead_boards()
 print("ALL DISCOVERY TESTS PASSED")
