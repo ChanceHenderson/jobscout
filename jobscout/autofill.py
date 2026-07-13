@@ -1080,28 +1080,25 @@ class FormFiller:
             # user can resize/maximize while reviewing. Prefer the user's
             # installed Chrome build over bundled Chromium — it's their
             # real browser (standard UA); we do NOT mask automation.
-            launch_kw = dict(headless=self.headless,
-                             args=["--start-maximized"])
             browser = None
-            if self.headless:  # tests: ephemeral, no profile writes
-                try:
-                    browser = p.chromium.launch(channel="chrome",
-                                                **launch_kw)
-                except Exception:  # noqa: BLE001 — Chrome not installed
-                    browser = p.chromium.launch(**launch_kw)
+            if self.headless:  # tests: bundled Chromium, truly windowless
+                # no channel="chrome" and no --start-maximized here: real
+                # Chrome + maximize briefly flashes a window on Windows
+                browser = p.chromium.launch(headless=True)
                 context = browser.new_context(no_viewport=True)
             else:
                 # a persistent local profile: log into job boards ONCE by
                 # hand and the session cookie survives future applies.
                 # Credentials themselves are never typed or stored by us.
                 profile_dir = str(Path("browser_profile").absolute())
+                headed = dict(headless=False, no_viewport=True,
+                              args=["--start-maximized"])
                 try:
                     context = p.chromium.launch_persistent_context(
-                        profile_dir, channel="chrome", no_viewport=True,
-                        **launch_kw)
+                        profile_dir, channel="chrome", **headed)
                 except Exception:  # noqa: BLE001 — Chrome not installed
                     context = p.chromium.launch_persistent_context(
-                        profile_dir, no_viewport=True, **launch_kw)
+                        profile_dir, **headed)
             # fail fast: a widget that refuses input should become a
             # needs-you line in seconds, not a 30s-per-field stall
             context.set_default_timeout(5000)
