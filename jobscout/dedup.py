@@ -116,11 +116,19 @@ def ingest(db: Database, index: DedupIndex, listing: Listing) -> str:
         return "new"
 
     if source_priority(listing.source) < source_priority(canonical.source):
-        # better source for a job we already hold — promote in place
-        db.promote_canonical(canonical.listing_id, listing.url, listing.source)
+        # better source (e.g. Greenhouse over Adzuna) — promote AND
+        # overwrite the stored row with its richer data, then it rescores
+        db.promote_over(canonical.listing_id, listing)
+        # keep the in-memory copy consistent for later candidates this run
         canonical.url, canonical.source = listing.url, listing.source
+        canonical.description = listing.description or canonical.description
+        canonical.company = listing.company
+        canonical.score = None
+        if listing.salary_min is not None or listing.salary_max is not None:
+            canonical.salary_min = listing.salary_min
+            canonical.salary_max = listing.salary_max
+        return "promoted"
     db.merge_duplicate(canonical.listing_id, listing)
-    # keep the in-memory copy consistent for later candidates this run
     if canonical.salary_min is None and listing.salary_min is not None:
         canonical.salary_min = listing.salary_min
         canonical.salary_max = listing.salary_max

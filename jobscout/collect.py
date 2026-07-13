@@ -29,6 +29,7 @@ class SourceResult:
     inserted: int = 0
     refreshed: int = 0
     merged: int = 0
+    promoted: int = 0     # higher-priority source overwrote a stored dup
     filtered: int = 0     # hard-filtered (wrong arrangement, contract, stale)
     seen: int = 0         # skipped via the seen-URL cache
     discovered: int = 0   # ATS boards revealed by this source's URLs
@@ -56,8 +57,10 @@ class CollectReport:
         total_merged = sum(r.merged for r in self.results)
         total_filtered = sum(r.filtered for r in self.results)
         total_seen = sum(r.seen for r in self.results)
+        total_promoted = sum(r.promoted for r in self.results)
         lines.append(f"Total: {total_new} new listings, "
                      f"{total_merged} duplicates merged, "
+                     f"{total_promoted} promoted (overwrote lower-value dup), "
                      f"{total_filtered} hard-filtered, "
                      f"{total_seen} previously seen")
         total_disc = sum(r.discovered for r in self.results)
@@ -151,6 +154,8 @@ def run_collect(db: Database, profile: Profile,
                     result.inserted += 1
                 elif outcome == "merged":
                     result.merged += 1
+                elif outcome == "promoted":
+                    result.promoted += 1
                 else:
                     result.refreshed += 1
             if name in ATS_SOURCES:

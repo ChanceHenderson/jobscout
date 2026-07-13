@@ -335,18 +335,22 @@ def test_ingest_merge_and_promote():
                 salary_raw="$150k-$180k")
         assert ingest(db, index, agg) == "new"
 
-        # ATS copy arrives second → merged AND promoted to canonical
+        # give the stored adzuna row a score, to prove promote resets it
+        db.update_score(db.all_listings()[0].listing_id, 0.6, {"title": 1.0},
+                        "old")
+        # ATS copy arrives second → promoted, overwriting the stored row
         ats = L(source="greenhouse", url="https://boards.greenhouse.io/acme/1",
                 description=DESC + " More detail than the mirror had.")
-        assert ingest(db, index, ats) == "merged"
+        assert ingest(db, index, ats) == "promoted"
         stored = db.all_listings()
         assert len(stored) == 1
         row = stored[0]
         assert row.url == "https://boards.greenhouse.io/acme/1"  # promoted
         assert row.source == "greenhouse"
         assert "https://adzuna.example/1" in row.alt_urls
-        assert row.salary_min == 150000          # mirror's salary retained
-        assert "More detail" in row.description  # longer description won
+        assert row.salary_min == 150000          # greenhouse had none → kept
+        assert "More detail" in row.description  # greenhouse description won
+        assert row.score is None                 # reset for rescore/rejudge
 
         # third mirror (jobspy) folds in without promotion
         spy = L(source="jobspy:indeed", url="https://indeed.example/7",
@@ -448,10 +452,30 @@ test_hard_filter_reason()
 test_canonical_url_key()
 test_alt_urls_key_dedupe()
 test_location_scope()
+def test_promote_overwrites_salary():
+    path = _tmp_db()
+    with Database(path) as db:
+        idx = DedupIndex(db.all_listings())
+        ingest(db, idx, L(source="adzuna", url="https://adzuna.example/9",
+                          salary_min=100000, salary_max=110000,
+                          salary_raw="$100-110k (estimated)",
+                          tags=["salary-estimated"]))
+        assert ingest(db, idx, L(
+            source="greenhouse", url="https://boards.greenhouse.io/x/1",
+            salary_min=180000, salary_max=210000,
+            salary_raw="$180-210k")) == "promoted"
+        row = db.all_listings()[0]
+        assert row.salary_min == 180000 and row.salary_max == 210000
+        assert row.source == "greenhouse"
+    os.unlink(path)
+    print("promote overwrites salary OK")
+
+
 test_posting_age()
 test_normalize_listing_fills_salary()
 test_is_duplicate()
 test_source_priority()
 test_ingest_merge_and_promote()
+test_promote_overwrites_salary()
 test_collect_integration()
 print("ALL PHASE 3 TESTS PASSED")

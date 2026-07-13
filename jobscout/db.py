@@ -312,6 +312,43 @@ class Database:
         )
         self.conn.commit()
 
+    def promote_over(self, canonical_id: int, better: Listing) -> None:
+        """A higher-priority source (e.g. Greenhouse) duplicates a stored
+        lower-value row (e.g. Adzuna): make the better one canonical AND
+        overwrite the row's data with its richer fields, then reset
+        scoring so score/judge redo it on the new data. Status is kept
+        (don't un-hide/un-apply)."""
+        from .normalize import canonical_url_key
+        row = self.conn.execute(
+            "SELECT url, alt_urls FROM listings WHERE id=?", (canonical_id,)
+        ).fetchone()
+        alts = set(json.loads(row["alt_urls"]))
+        alts.add(row["url"])
+        alts.discard(better.url)
+        upd = {
+            "url": better.url, "source": better.source,
+            "alt_urls": json.dumps(sorted(alts)),
+            "company": better.company,
+            "location": better.location, "arrangement": better.arrangement,
+            "tags": json.dumps(better.tags),
+            # reset scoring/judging so the pipeline reruns on new data
+            "score": None, "score_breakdown": "{}", "rationale": "",
+            "pros": "[]", "cons": "[]",
+        }
+        if better.description:
+            upd["description"] = better.description
+        if better.salary_min is not None or better.salary_max is not None:
+            upd["salary_min"] = better.salary_min
+            upd["salary_max"] = better.salary_max
+            upd["salary_raw"] = better.salary_raw
+            upd["salary_currency"] = better.salary_currency
+        if better.posted_at:
+            upd["posted_at"] = better.posted_at
+        sets = ", ".join(f"{k}=?" for k in upd)
+        self.conn.execute(f"UPDATE listings SET {sets} WHERE id=?",
+                          (*upd.values(), canonical_id))
+        self.conn.commit()
+
     def promote_canonical(self, canonical_id: int, new_url: str,
                           new_source: str) -> None:
         """A better source arrived for a stored job: swap in its URL/source
