@@ -22,12 +22,15 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
+
+import requests
 
 from .db import Database
 from .normalize import normalize_company
-from .sources.base import PoliteSession
+from .sources.base import USER_AGENT, PoliteSession
 
 # order matters: the embed form must match before the generic board form,
 # or "embed" would be captured as a slug
@@ -258,43 +261,94 @@ def probe_names(db: Database, names: Iterable[str],
     return report
 
 
+def board_reachable(session: requests.Session, ats: str, slug: str,
+                    timeout=(10, 20)) -> Optional[bool]:
+    """Reachability of one board, by HTTP status only:
+    True = exists (200, even with no current openings),
+    False = gone (404),
+    None = unknown (5xx/429/network) — never disable on a transient.
+    Distinct from probe_slug, which requires *open jobs* (for discovery)."""
+    spec = _PROBE.get(ats)
+    if spec is None:
+        return None
+    url = spec[0].format(slug=slug)
+    try:
+        r = session.get(url, timeout=timeout,
+                        headers={"User-Agent": USER_AGENT})
+    except requests.RequestException:
+        return None
+    if r.status_code == 404:
+        return False
+    if r.status_code == 200:
+        return True
+    return None
+
+
 @dataclass
 class PruneReport:
     checked: int = 0
     alive: int = 0
     disabled: int = 0
+    unknown: int = 0      # transient/unclear — left active
 
     def summary(self) -> str:
+        extra = f", {self.unknown} unclear (kept)" if self.unknown else ""
         return (f"Reachability: checked {self.checked} boards — "
-                f"{self.alive} alive, {self.disabled} dead and disabled.")
+                f"{self.alive} alive, {self.disabled} gone (404) and "
+                f"disabled{extra}.")
 
 
 def prune_dead_boards(db: Database, ats_types: Optional[Iterable[str]] = None,
-                      http: Optional[PoliteSession] = None,
-                      limit: int = 0, on_each=None) -> PruneReport:
-    """Probe every active board and disable the ones that no longer
-    exist. This is the standalone reachability check — the same probe
-    collect does per board, but without fetching/processing listings, so
-    you can clean the registry up front. ~1 req/sec/vendor."""
-    http = http or PoliteSession()
+                      limit: int = 0, workers: int = 8,
+                      probe_fn: Optional[Callable[[str, str], Optional[bool]]]
+                      = None, on_each=None) -> PruneReport:
+    """Standalone reachability sweep: check active boards concurrently and
+    disable only the ones that return a definitive 404. The HTTP probes
+    run in a bounded thread pool (I/O-bound — many can be in flight at
+    once); all DB writes happen on this thread, so SQLite is never
+    touched concurrently. Only 404s disable — a 200 (even with no current
+    openings) or a transient error leaves the board active."""
     report = PruneReport()
     boards = [c for c in db.companies(active_only=True)
               if ats_types is None or c["ats"] in ats_types]
+    if limit:
+        boards = boards[:limit]
     total = len(boards)
-    for i, c in enumerate(boards, 1):
-        if limit and report.checked >= limit:
-            break
-        ats, slug = c["ats"], c["slug"]
-        alive = probe_slug(http, ats, slug)
-        db.record_probe(ats, slug, alive)
-        report.checked += 1
-        if alive:
-            report.alive += 1
-        else:
-            db.set_company_active(ats, slug, False)
-            report.disabled += 1
-        if on_each is not None:
-            on_each(i, total, ats, slug, alive)
+
+    # default probe shares one Session (its urllib3 pool is thread-safe)
+    session = None
+    if probe_fn is None:
+        session = requests.Session()
+        probe_fn = lambda ats, slug: board_reachable(session, ats, slug)
+
+    done = 0
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futures = {ex.submit(probe_fn, c["ats"], c["slug"]): c
+                       for c in boards}
+            for fut in as_completed(futures):
+                c = futures[fut]
+                ats, slug = c["ats"], c["slug"]
+                try:
+                    status = fut.result()
+                except Exception:  # noqa: BLE001 — worker error = unknown
+                    status = None
+                done += 1
+                report.checked += 1
+                if status is False:
+                    db.record_probe(ats, slug, False)
+                    db.set_company_active(ats, slug, False)
+                    report.disabled += 1
+                elif status is True:
+                    db.record_probe(ats, slug, True)
+                    report.alive += 1
+                else:
+                    report.unknown += 1
+                if on_each is not None:
+                    on_each(done, total, ats, slug, status)
+    finally:
+        if session is not None:
+            session.close()
     return report
 
 

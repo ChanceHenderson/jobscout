@@ -261,34 +261,42 @@ test_harvest_common_crawl()
 test_probe_names_with_cache()
 test_probe_slug_shapes()
 def test_prune_dead_boards():
-    """Standalone reachability check: probe active boards, disable dead."""
+    """Parallel reachability check: 404 disables, 200 keeps, transient
+    (None) leaves the board active. DB writes stay on the main thread."""
     path = _tmp_db()
     with Database(path) as db:
-        db.add_company("greenhouse", "live")
-        db.add_company("greenhouse", "gone")
-        db.add_company("lever", "alsolive")
-        http = FakeHttp(json_map={
-            "boards-api.greenhouse.io/v1/boards/live/jobs": {"jobs": [{"id": 1}]},
-            "api.lever.co/v0/postings/alsolive": [{"id": "a"}],
-            # 'gone' has no canned response → probe_slug returns False
-        })
+        db.add_company("greenhouse", "live")     # 200 -> alive
+        db.add_company("greenhouse", "gone")     # 404 -> disabled
+        db.add_company("greenhouse", "empty")    # 200 (no openings) -> alive
+        db.add_company("lever", "flaky")         # transient -> kept, unknown
+
+        # injected probe: (ats,slug) -> True/False/None, no real HTTP
+        status_map = {("greenhouse", "live"): True,
+                      ("greenhouse", "gone"): False,
+                      ("greenhouse", "empty"): True,
+                      ("lever", "flaky"): None}
         seen = []
         report = prune_dead_boards(
-            db, http=http, on_each=lambda i, t, a, s, alive: seen.append(
-                (s, alive)))
-        assert report.checked == 3
-        assert report.alive == 2 and report.disabled == 1
+            db, workers=4, probe_fn=lambda a, s: status_map[(a, s)],
+            on_each=lambda d, t, a, s, st: seen.append((s, st)))
+        assert report.checked == 4
+        assert report.alive == 2       # live + empty
+        assert report.disabled == 1    # gone
+        assert report.unknown == 1     # flaky kept
         active = {(c["ats"], c["slug"]) for c in db.companies()}
-        assert ("greenhouse", "gone") not in active   # disabled
+        assert ("greenhouse", "gone") not in active
         assert ("greenhouse", "live") in active
-        assert ("lever", "alsolive") in active
-        # dead result cached so it isn't re-probed pointlessly
+        assert ("greenhouse", "empty") in active     # not disabled!
+        assert ("lever", "flaky") in active          # transient kept
         assert db.probe_seen("greenhouse", "gone") is False
-        # ats filter limits the sweep
-        report2 = prune_dead_boards(db, ats_types=["lever"], http=http)
+        assert len(seen) == 4          # progress fired for every board
+        # ats filter + limit
+        report2 = prune_dead_boards(
+            db, ats_types=["greenhouse"], limit=1,
+            probe_fn=lambda a, s: True)
         assert report2.checked == 1
     os.unlink(path)
-    print("prune dead boards OK")
+    print("prune dead boards (parallel) OK")
 
 
 test_crawl_yield_recording()

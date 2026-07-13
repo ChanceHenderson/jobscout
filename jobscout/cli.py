@@ -244,14 +244,16 @@ def cmd_companies(args: argparse.Namespace) -> int:
             n_active = len([c for c in db.companies(active_only=True)
                             if ats_types is None or c["ats"] in ats_types])
             print(f"Checking reachability of {n_active} active boards "
-                  "(~1/sec; dead ones get disabled)…")
+                  f"({args.workers} at a time; only 404s get disabled)…")
 
-            def show(i, total, ats, slug, alive):
-                mark = "ok" if alive else "DEAD — disabled"
-                print(f"  #{i}/{total} {ats}:{slug} — {mark}", flush=True)
+            def show(done, total, ats, slug, status):
+                mark = ("ok" if status is True
+                        else "DEAD (404) — disabled" if status is False
+                        else "unclear — kept")
+                print(f"  #{done}/{total} {ats}:{slug} — {mark}", flush=True)
 
             report = prune_dead_boards(db, ats_types, limit=args.limit or 0,
-                                       on_each=show)
+                                       workers=args.workers, on_each=show)
             print(report.summary())
             return 0
 
@@ -862,7 +864,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--no-llm", action="store_true",
                         help="facts: skip the local-LLM fallback")
     p_comp.add_argument("--limit", type=int, default=0,
-                        help="facts: max companies to look up this run")
+                        help="facts/prune: max companies to process this run")
+    p_comp.add_argument("--workers", type=int, default=8,
+                        help="prune: concurrent reachability checks")
     p_comp.add_argument("--indexes", type=int, default=2,
                         help="harvest: how many recent Common Crawl indexes "
                              "to scan")
