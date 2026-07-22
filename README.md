@@ -106,8 +106,8 @@ jobscout apply 42              # or the 🚀 Apply button on the dashboard
 Opens the posting in a real browser and fills what your profile can
 answer: contact details, links, work authorization, EEO self-ID
 (voluntary — skipped answers are just flagged per-form), salary, notice
-period, and the resume upload (`resumes/` holds a standard and a
-code-editor-themed PDF; each listing gets a suggested pick). The local
+period, and the resume upload (drop your resume — any filename — into
+the `resumes/` folder; it isn't tracked by git). The local
 LLM interprets fields the matcher doesn't recognize and can draft
 "why us?" answers when `auto_motivation` is on (always flagged for
 review). Hard rules: **it never clicks submit**, never ticks consent

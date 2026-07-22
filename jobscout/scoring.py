@@ -396,10 +396,6 @@ def score_listings(db: Database, profile: Profile,
                      + JUDGE_BLEND * llm_fit)
             rationale = l.rationale
         db.update_score(l.listing_id, round(score, 4), breakdown, rationale)
-        if not l.resume:  # first scoring decides the resume suggestion
-            from .autofill import suggest_resume
-            l.resume = suggest_resume(l)
-            db.set_resume_hint(l.listing_id, l.resume)
         l.score = score
         report.scored += 1
 

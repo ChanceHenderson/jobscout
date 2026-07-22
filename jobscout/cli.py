@@ -607,7 +607,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
     """Open the posting in a browser, autofill what the profile can
     answer, and leave submission to the user. Never submits, never ticks
     consent boxes, never creates accounts."""
-    from .autofill import FormFiller, resume_path, suggest_resume
+    from .autofill import FormFiller, find_resume
     from .llm import OllamaClient
     from datetime import date
     with Database(args.db) as db:
@@ -635,11 +635,10 @@ def cmd_apply(args: argparse.Namespace) -> int:
                       f"aggregator: {best_url}")
                 listing.url = best_url  # session-only; DB row unchanged
 
-        kind = args.resume or listing.resume or suggest_resume(listing)
-        rpath = resume_path(kind)
-        if not rpath.exists():
-            print(f"Resume not found: {rpath} — run from the project root "
-                  "or fix the resumes folder.")
+        rpath = find_resume()
+        if rpath is None:
+            print("No resume found — put your resume (PDF or similar) in "
+                  "the resumes/ folder and run from the project root.")
             return 1
 
         client = OllamaClient()
@@ -948,8 +947,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply = sub.add_parser(
         "apply", help="autofill a job application in a browser (you submit)")
     p_apply.add_argument("listing_id", type=int)
-    p_apply.add_argument("--resume", choices=["standard", "code_editor"],
-                         default="", help="override the suggested resume")
     p_apply.add_argument("--headless", action="store_true",
                          help="no visible browser (testing only)")
     p_apply.add_argument("--no-wait", action="store_true",

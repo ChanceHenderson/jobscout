@@ -30,39 +30,22 @@ from .llm import OllamaClient, OllamaError
 from .models import Listing, Profile
 
 RESUME_DIR = Path("resumes")
-RESUME_STANDARD = "chanceHendersonCV.pdf"
-RESUME_CODE = "chanceHendersonCV_code_editor.pdf"
-
-# ---------- resume suggestion ----------
-
-_STARTUP_SIGNALS = re.compile(
-    r"\b(startup|series [a-d]\b|seed.stage|seed.funded|y ?combinator|"
-    r"fast.paced|move fast|small team|founding|equity|stock options|"
-    r"venture.backed|scale.?up|our mission|we're building|we are building)\b",
-    re.I)
-_CORPORATE_SIGNALS = re.compile(
-    r"\b(bank|banking|insurance|financial services|healthcare|hospital|"
-    r"clinical|government|federal|public sector|defense|aerospace|"
-    r"university|consulting|fortune \d+|enterprise customers|"
-    r"compliance|regulated)\b", re.I)
+_RESUME_EXTS = (".pdf", ".doc", ".docx", ".rtf", ".odt", ".txt")
 
 
-def suggest_resume(listing: Listing) -> str:
-    """"code_editor" for startup-flavored postings, "standard" otherwise
-    (the safe default for anywhere formal)."""
-    blob = f"{listing.company}\n{listing.description[:4000]}\n" \
-           f"{' '.join(listing.tags)}"
-    startup = len(_STARTUP_SIGNALS.findall(blob))
-    corporate = len(_CORPORATE_SIGNALS.findall(blob))
-    if listing.source in ("ashby", "remoteok", "lever"):
-        startup += 1   # these skew heavily toward startups
-    if "workday" in listing.url or "adp.com" in listing.url:
-        corporate += 2
-    return "code_editor" if startup > corporate else "standard"
-
-
-def resume_path(kind: str, base: Path = RESUME_DIR) -> Path:
-    return base / (RESUME_CODE if kind == "code_editor" else RESUME_STANDARD)
+def find_resume(base: Path = RESUME_DIR) -> Optional[Path]:
+    """The user's resume: whatever document lives in resumes/, any
+    filename. With several candidates the most recently modified wins
+    (the natural read of "my latest resume"); None when the folder is
+    missing or empty."""
+    if not base.is_dir():
+        return None
+    candidates = [p for p in base.iterdir()
+                  if p.is_file() and p.suffix.lower() in _RESUME_EXTS
+                  and not p.name.startswith(".")]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
 # ---------- ATS detection ----------

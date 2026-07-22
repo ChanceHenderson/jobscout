@@ -229,8 +229,6 @@ def _render_card(l: Listing, app_note: str = "",
         verdict += f'<div class="cons"><ul>{items}</ul></div>'
     pills = ""
     pill_items = list(l.tags[:10])
-    if l.resume:
-        pill_items.insert(0, f"resume: {l.resume}")
     if pill_items:
         pills = '<div class="pills">' + "".join(
             f'<span class="pill">{e(t)}</span>' for t in pill_items) + "</div>"

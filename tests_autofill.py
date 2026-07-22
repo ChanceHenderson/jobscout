@@ -1,4 +1,4 @@
-"""Tests for the application autofiller: resume suggestion, field
+"""Tests for the application autofiller: resume discovery, field
 classification, option matching, the full Playwright fill run against a
 local HTML fixture (headless, FakeLLM — no network, no Ollama), and the
 dashboard /apply endpoint with a stubbed launcher."""
@@ -10,8 +10,8 @@ import urllib.request
 from pathlib import Path
 
 from jobscout.autofill import (ApplyReport, FieldReport, application_mode,
-                               best_option, classify_field, FormField,
-                               suggest_resume)
+                               best_option, classify_field, find_resume,
+                               FormField)
 from jobscout.db import Database
 from jobscout.models import ExperienceEntry, Listing, Profile
 
@@ -41,20 +41,23 @@ def L(**kw):
     return Listing(**base)
 
 
-def test_suggest_resume():
-    startup = L(description="We're a fast-paced seed-stage startup, "
-                            "equity for everyone, small team.",
-                source="ashby")
-    corp = L(description="Fortune 500 financial services firm with "
-                         "regulated compliance obligations.",
-             company="MegaBank", source="adzuna")
-    assert suggest_resume(startup) == "code_editor"
-    assert suggest_resume(corp) == "standard"
-    assert suggest_resume(L(description="")) == "standard"  # safe default
-    assert suggest_resume(L(
-        url="https://x.myworkdayjobs.com/x", source="ashby",
-        description="startup")) == "standard"  # workday outweighs
-    print("suggest_resume OK")
+def test_find_resume():
+    """One resume, any filename: whatever document sits in resumes/ is
+    used; several candidates -> newest wins; none -> None."""
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        assert find_resume(base) is None            # empty folder
+        assert find_resume(base / "missing") is None  # no folder at all
+        (base / "notes.log").write_text("x")        # non-document ignored
+        assert find_resume(base) is None
+        cv = base / "my_cv_2026.pdf"
+        cv.write_bytes(b"%PDF-1.4 fake")
+        assert find_resume(base) == cv
+        newer = base / "newer.docx"
+        newer.write_bytes(b"fake")
+        os.utime(cv, (1, 1))                        # make the pdf older
+        assert find_resume(base) == newer
+    print("find_resume OK")
 
 
 def test_application_mode():
@@ -583,7 +586,7 @@ def test_dashboard_apply_endpoint():
     print("dashboard apply endpoint OK")
 
 
-test_suggest_resume()
+test_find_resume()
 test_application_mode()
 test_classify_field()
 test_best_option()

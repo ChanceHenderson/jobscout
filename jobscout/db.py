@@ -45,7 +45,6 @@ CREATE TABLE IF NOT EXISTS listings (
     first_seen TEXT NOT NULL,
     alt_urls TEXT DEFAULT '[]',
     tags TEXT DEFAULT '[]',
-    resume TEXT DEFAULT '',
     score REAL,
     score_breakdown TEXT DEFAULT '{}',
     rationale TEXT DEFAULT '',
@@ -171,11 +170,18 @@ class Database:
                 self.conn.execute("PRAGMA table_info(listings)")}
         for col, decl in (("tags", "TEXT DEFAULT '[]'"),
                           ("pros", "TEXT DEFAULT '[]'"),
-                          ("cons", "TEXT DEFAULT '[]'"),
-                          ("resume", "TEXT DEFAULT ''")):
+                          ("cons", "TEXT DEFAULT '[]'")):
             if col not in cols:
                 self.conn.execute(
                     f"ALTER TABLE listings ADD COLUMN {col} {decl}")
+        if "resume" in cols:
+            # the per-listing resume hint is gone (one resume, any name,
+            # in resumes/); drop the column where sqlite allows it
+            try:
+                self.conn.execute(
+                    "ALTER TABLE listings DROP COLUMN resume")
+            except sqlite3.OperationalError:
+                pass  # pre-3.35 sqlite: harmless leftover column
         co_cols = {r["name"] for r in
                    self.conn.execute("PRAGMA table_info(companies)")}
         if "fail_count" not in co_cols:
@@ -369,6 +375,7 @@ class Database:
     def _row_to_listing(self, row: sqlite3.Row) -> Listing:
         d = dict(row)
         d["listing_id"] = d.pop("id")
+        d.pop("resume", None)  # leftover column on pre-3.35 sqlite
         for key in ("alt_urls", "tags", "pros", "cons"):
             d[key] = json.loads(d[key] or "[]")
         d["score_breakdown"] = json.loads(d["score_breakdown"] or "{}")
@@ -406,11 +413,6 @@ class Database:
             params.append(json.dumps(cons))
         params.append(listing_id)
         self.conn.execute(f"UPDATE listings SET {sets} WHERE id=?", params)
-        self.conn.commit()
-
-    def set_resume_hint(self, listing_id: int, resume: str) -> None:
-        self.conn.execute("UPDATE listings SET resume=? WHERE id=?",
-                          (resume, listing_id))
         self.conn.commit()
 
     def set_application_notes(self, application_id: int, notes: str) -> None:

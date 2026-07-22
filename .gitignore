@@ -5,6 +5,7 @@ secrets.json
 job_search.csv
 cover_letters/
 browser_profile/
+resumes/
 
 # machine-local tool settings
 .claude/settings.local.json
