@@ -44,9 +44,16 @@ JUDGE_SCHEMA = {
 }
 
 
+def _skill_label(s) -> str:
+    """'Python (10 yrs)' when years are known — grounds seniority calls."""
+    return f"{s.name} ({s.years:g} yrs)" if s.years else s.name
+
+
 def _profile_block(profile: Profile) -> str:
-    skills_love = ", ".join(s.name for s in profile.skills if s.enjoys)
-    skills_meh = ", ".join(s.name for s in profile.skills if not s.enjoys)
+    skills_love = ", ".join(_skill_label(s) for s in profile.skills
+                            if s.enjoys)
+    skills_meh = ", ".join(_skill_label(s) for s in profile.skills
+                           if not s.enjoys)
     lines = [
         f"Narrative: {profile.narrative or '(none)'}",
         f"Target titles: {', '.join(profile.target_titles) or '(any)'}",
@@ -69,6 +76,28 @@ def _profile_block(profile: Profile) -> str:
     if profile.learned_notes:
         lines.append("Learned preferences from their past feedback:")
         lines.extend(f"  - {n}" for n in profile.learned_notes)
+    return "\n".join(lines)
+
+
+def _skill_evidence(profile: Profile, listing: Listing) -> str:
+    """Deterministic skill-overlap line: tells the model which of the
+    candidate's skills the posting actually names, so strengths/concerns
+    are anchored to the text instead of guessed."""
+    if not profile.skills:
+        return ""
+    from .scoring import _skill_present
+    text = f"{listing.title}\n{listing.description}".lower()
+    hit = [s.name for s in profile.skills if _skill_present(s.name, text)]
+    missing = [s.name for s in profile.skills
+               if s.enjoys and s.proficiency >= 4
+               and not _skill_present(s.name, text)]
+    lines = []
+    if hit:
+        lines.append("Candidate skills named in this posting: "
+                     + ", ".join(hit))
+    if missing:
+        lines.append("Top candidate skills NOT mentioned: "
+                     + ", ".join(missing[:8]))
     return "\n".join(lines)
 
 
@@ -104,6 +133,7 @@ location field is just the team's base) unless the description \
 explicitly contradicts it.
 Tags: {tags}
 Compensation: {comp}
+{_skill_evidence(profile, listing)}
 Description:
 {listing.description[:6000]}
 
@@ -111,8 +141,9 @@ Score fit_score from 0 (waste of their time) to 1 (they should apply \
 today). Judge seniority_match relative to the candidate's level. List \
 up to 4 short strengths (why this fits: matching skills, comp, growth) \
 and up to 4 short concerns (missing skills, salary risk, arrangement \
-mismatch, red flags in the posting). Write a 1-2 sentence rationale a \
-busy candidate can act on."""
+mismatch, red flags in the posting). Base skill claims on the \
+skill-overlap lines above and the description — do not invent stack \
+matches. Write a 1-2 sentence rationale a busy candidate can act on."""
 
 
 @dataclass

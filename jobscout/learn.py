@@ -43,7 +43,27 @@ STOPWORDS = {
     # title boilerplate that carries no preference signal
     "senior", "junior", "staff", "lead", "principal", "engineer",
     "developer", "manager", "ii", "iii", "iv",
+    # comparatives/quantifiers common in reasons ("more than a month old")
+    "more", "than", "less", "over", "about", "have", "has",
+    # staleness vocabulary — max_age_days handles freshness structurally;
+    # these words appearing in a description say nothing about fit
+    "old", "older", "ago", "month", "months", "week", "weeks", "day",
+    "days", "posted", "posting", "listed", "listing", "indication",
+    # arrangement vocabulary — the arrangement component owns this signal.
+    # naive sign-learning gets it exactly backwards: "on-site, not remote"
+    # on a rejection pushed "remote" NEGATIVE for a remote-only candidate
+    "remote", "onsite", "on-site", "hybrid", "site", "office",
+    # apply-flow boilerplate that leaked in via auto-recorded reasons
+    "via", "apply", "applied", "application", "jobscout",
+    "presently", "currently", "hold", "requires", "required", "experience",
 }
+
+
+def _noise_term(term: str) -> bool:
+    """A learned term is noise when every word in it is a stopword —
+    catches polluted bigrams like 'via jobscout' already in stored
+    profiles, which decay alone would take many runs to purge."""
+    return all(w in STOPWORDS for w in term.split())
 
 _WORD_RE = re.compile(r"[a-z][a-z0-9+#.]*")
 
@@ -55,7 +75,7 @@ LEARN_SCHEMA = {
         "disliked_terms": {"type": "array", "items": {"type": "string"},
                            "maxItems": 8},
         "notes": {"type": "array", "items": {"type": "string"},
-                  "maxItems": 5},
+                  "maxItems": 12},
     },
     "required": ["liked_terms", "disliked_terms", "notes"],
 }
@@ -78,22 +98,30 @@ def extract_terms(text: str, max_terms: int = 12) -> list[str]:
     return terms[:max_terms]
 
 
-def _llm_prompt(rows) -> str:
+def _llm_prompt(rows, existing_notes: list[str]) -> str:
     lines = []
     for r in rows:
         reason = f' Reason: "{r["reason"]}"' if r["reason"] else ""
         lines.append(f'- {r["verdict"].upper()}: "{r["title"]}" '
                      f'at {r["company"]}.{reason}')
+    notes_block = ""
+    if existing_notes:
+        notes_block = ("\nNotes already on file from earlier feedback:\n"
+                       + "\n".join(f"- {n}" for n in existing_notes) + "\n")
     return f"""A job seeker reviewed listings and gave these verdicts:
 
 {chr(10).join(lines)}
-
+{notes_block}
 Distill what this reveals about their durable preferences.
 - liked_terms / disliked_terms: lowercase technology, domain, or job-trait
   keywords likely to appear in future job descriptions (max 8 each; only
   what the verdicts actually support).
-- notes: up to 5 short preference statements for a recruiter to remember,
-  e.g. "prefers infrastructure-heavy roles". Only well-supported ones."""
+- notes: the COMPLETE updated set of preference statements for a recruiter
+  to remember (max 12). Start from the notes on file: keep the ones still
+  supported, merge near-duplicates into one, resolve contradictions in
+  favor of the newer verdicts, and add anything new these verdicts show,
+  e.g. "prefers infrastructure-heavy roles". Only well-supported notes —
+  this list REPLACES the notes on file."""
 
 
 @dataclass
@@ -124,7 +152,7 @@ class LearnReport:
 def _bump(weights: dict[str, float], term: str, delta: float,
           report: LearnReport) -> None:
     term = term.lower().strip()
-    if not term or term in STOPWORDS:
+    if not term or _noise_term(term):
         return
     weights[term] = max(-WEIGHT_CLAMP,
                         min(WEIGHT_CLAMP, weights.get(term, 0.0) + delta))
@@ -138,7 +166,8 @@ def learn(db: Database, profile: Profile,
     if not rows:
         return report
 
-    weights = {t: w * DECAY for t, w in profile.keyword_weights.items()}
+    weights = {t: w * DECAY for t, w in profile.keyword_weights.items()
+               if not _noise_term(t)}
     weights = {t: w for t, w in weights.items() if abs(w) >= PRUNE_BELOW}
 
     for r in rows:
@@ -153,17 +182,22 @@ def learn(db: Database, profile: Profile,
     if client is not None:
         try:
             # cap the batch so a big import stays inside the 8k context
-            out = client.chat_json(_llm_prompt(rows[:60]), LEARN_SCHEMA)
+            out = client.chat_json(
+                _llm_prompt(rows[:60], profile.learned_notes), LEARN_SCHEMA)
             for term in out.get("liked_terms", []):
                 _bump(weights, term, LLM_DELTA, report)
             for term in out.get("disliked_terms", []):
                 _bump(weights, term, -LLM_DELTA, report)
-            for note in out.get("notes", []):
-                note = note.strip()
-                if note and note not in profile.learned_notes:
-                    profile.learned_notes.append(note)
-                    report.notes_added.append(note)
-            profile.learned_notes = profile.learned_notes[-MAX_NOTES:]
+            # the model returns the consolidated full set (it saw the
+            # existing notes): near-duplicates merged, contradictions
+            # resolved — REPLACE rather than append, so the list stops
+            # accumulating five paraphrases of "prefers remote"
+            new_notes = [n.strip() for n in out.get("notes", [])
+                         if n.strip()]
+            if new_notes:
+                report.notes_added = [n for n in new_notes
+                                      if n not in profile.learned_notes]
+                profile.learned_notes = new_notes[-MAX_NOTES:]
             report.llm_used = True
         except OllamaError as e:
             report.llm_error = str(e)  # deterministic layer already applied

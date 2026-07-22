@@ -50,6 +50,45 @@ def test_helpers():
     print("helpers OK")
 
 
+def test_dedupe_terms():
+    from jobscout.sources.base import dedupe_terms
+    # word-order duplicates collapse to the first spelling
+    assert dedupe_terms(["test automation engineer",
+                         "automation test engineer"]) \
+        == ["test automation engineer"]
+    # light stemming: 'testing' == 'test'
+    assert dedupe_terms(["test automation engineer",
+                         "automation testing engineer"]) \
+        == ["test automation engineer"]
+    # a strictly-narrower superset term is redundant (AND semantics)
+    assert dedupe_terms(["SDET", "Sr. SDET"]) == ["SDET"]
+    assert dedupe_terms(["software test automation engineer",
+                         "test automation engineer"]) \
+        == ["test automation engineer"]
+    # unrelated terms all survive, order preserved
+    assert dedupe_terms(["QA Lead", "Automation Lead", "QA Engineer"]) \
+        == ["QA Lead", "Automation Lead", "QA Engineer"]
+    assert dedupe_terms(["", "  ", "SDET"]) == ["SDET"]
+    print("dedupe_terms OK")
+
+
+def test_from_profile_unions_titles():
+    """search_terms alone used to shadow target_titles, so a board job
+    titled plain 'QA Engineer' was never matched. from_profile now feeds
+    the deduped union to every adapter."""
+    q = SearchQuery.from_profile(Profile(
+        search_terms=["test automation engineer"],
+        target_titles=["QA Engineer", "Automation Test Engineer"],
+        arrangements=["remote"], locations=["US"]))
+    assert q.terms == ["test automation engineer", "QA Engineer"]
+    assert title_matches("Senior QA Engineer", q.terms)
+    assert q.remote_only is True
+    q2 = SearchQuery.from_profile(Profile(
+        search_terms=["x"], arrangements=["remote", "hybrid"]))
+    assert q2.remote_ok and not q2.remote_only
+    print("from_profile union OK")
+
+
 def test_greenhouse():
     # greenhouse now fetches board JSON via a thread pool with its own
     # session, so inject canned data by overriding _board_json (per slug)
@@ -111,16 +150,26 @@ def test_greenhouse_parallel_completeness():
     print("greenhouse parallel completeness OK")
 
 
+def _board_adapter(cls, boards):
+    """Adapter with canned per-slug board JSON injected at the thread-pool
+    seam (same pattern as the greenhouse tests): boards maps slug ->
+    (data, status)."""
+    adapter = cls(FakeHttp({}))
+    adapter._new_session = lambda: None
+    adapter._board_json = lambda session, slug: boards.get(slug, (None, 404))
+    return adapter
+
+
 def test_lever():
-    http = FakeHttp({"api.lever.co/v0/postings/acme": [
+    adapter = _board_adapter(LeverAdapter, {"acme": ([
         {"text": "Data Engineer II", "hostedUrl": "https://jobs.lever.co/acme/abc",
          "categories": {"location": "Austin, TX", "commitment": "Full-Time",
                         "team": "Data"}, "workplaceType": "hybrid",
          "descriptionPlain": "Do data things.", "createdAt": 1751328000000,
          "salaryRange": {"min": 150000, "max": 180000, "currency": "USD",
                           "interval": "per-year-salary"}},
-    ]})
-    got = LeverAdapter(http).fetch(QUERY, COMPANIES)
+    ], 200)})
+    got = adapter.fetch(QUERY, COMPANIES)
     assert len(got) == 1
     l = got[0]
     assert l.arrangement == "hybrid"
@@ -131,20 +180,20 @@ def test_lever():
 
 
 def test_lever_hourly_annualized():
-    http = FakeHttp({"api.lever.co/v0/postings/acme": [
+    adapter = _board_adapter(LeverAdapter, {"acme": ([
         {"text": "Data Engineer (Contract)", "hostedUrl": "https://jobs.lever.co/acme/h1",
          "categories": {}, "descriptionPlain": "",
          "salaryRange": {"min": 75, "max": 90, "currency": "USD",
                           "interval": "hourly"}},
-    ]})
-    l = LeverAdapter(http).fetch(QUERY, COMPANIES)[0]
+    ], 200)})
+    l = adapter.fetch(QUERY, COMPANIES)[0]
     assert l.salary_min == 75 * 2080 and l.salary_max == 90 * 2080
     assert "75-90" in l.salary_raw  # original figures preserved
     print("lever hourly OK")
 
 
 def test_ashby():
-    http = FakeHttp({"api.ashbyhq.com/posting-api/job-board/acme": {"jobs": [
+    adapter = _board_adapter(AshbyAdapter, {"acme": ({"jobs": [
         {"title": "Senior Data Engineer", "jobUrl": "https://jobs.ashbyhq.com/acme/1",
          "location": "San Francisco", "isRemote": True, "isListed": True,
          "department": "Engineering", "employmentType": "FullTime",
@@ -153,8 +202,8 @@ def test_ashby():
          "publishedAt": "2026-07-02T00:00:00Z"},
         {"title": "Data Engineer (unlisted)", "jobUrl": "https://jobs.ashbyhq.com/acme/2",
          "isListed": False, "descriptionHtml": ""},
-    ]}})
-    got = AshbyAdapter(http).fetch(QUERY, COMPANIES)
+    ]}, 200)})
+    got = adapter.fetch(QUERY, COMPANIES)
     assert len(got) == 1, "unlisted jobs skipped"
     l = got[0]
     assert l.arrangement == "remote"
@@ -165,7 +214,9 @@ def test_ashby():
 
 
 def test_smartrecruiters():
-    http = FakeHttp({
+    # crawls run through a dedicated session now, so canned JSON is
+    # injected at the _session_json seam (checked most-specific first)
+    responses = {
         "/postings/99": {"jobAd": {"sections": {
             "jobDescription": {"text": "<p>Pipelines &amp; warehouses</p>"},
             "qualifications": {"text": "<p>5 years SQL</p>"}}}},
@@ -179,15 +230,27 @@ def test_smartrecruiters():
             {"id": "98", "name": "Recruiter",
              "location": {"city": "Denver"}},
         ]},
-    })
-    got = SmartRecruitersAdapter(http).fetch(QUERY, COMPANIES)
+    }
+    calls = []
+
+    def fake_session_json(session, url, params=None):
+        calls.append((url, params))
+        for key, value in responses.items():
+            if key in url:
+                return value, 200
+        return None, 404
+
+    adapter = SmartRecruitersAdapter(FakeHttp({}))
+    adapter._new_session = lambda: None
+    adapter._session_json = fake_session_json
+    got = adapter.fetch(QUERY, COMPANIES)
     assert len(got) == 1
     l = got[0]
     assert "Pipelines & warehouses" in l.description and "5 years SQL" in l.description
     assert l.url == "https://jobs.smartrecruiters.com/acme/99"
     assert l.tags == ["Full-time", "Senior"]
     # detail fetched only for the matching posting: 1 list + 1 detail call
-    assert len(http.calls) == 2
+    assert len(calls) == 2
     print("smartrecruiters OK")
 
 

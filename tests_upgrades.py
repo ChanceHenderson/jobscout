@@ -201,7 +201,7 @@ class VecEmbedder:
         n = (mean[0] ** 2 + mean[1] ** 2) ** 0.5 or 1.0
         return [mean[0] / n, mean[1] / n]
 
-    def similarity(self, vec, listing):
+    def similarity(self, vec, listing, window=None):
         lv = self.listing_vector(listing)
         sim = vec[0] * lv[0] + vec[1] * lv[1]
         return max(0.0, min(1.0, (sim + 1) / 2))

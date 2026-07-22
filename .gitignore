@@ -16,7 +16,7 @@ browser_profile/
 *.db-shm
 
 # python
-.venv/
+okf_bundle/
 __pycache__/
 *.pyc
 *.egg-info/

@@ -164,12 +164,28 @@ refresh stored fields.
   remote boards (RemoteOK, WeWorkRemotely, Remotive), USAJobs (federal,
   needs a free key), Hacker News "Who's Hiring" (LLM-parsed), Adzuna
   API, and JobSpy (Indeed, Google Jobs, ZipRecruiter, LinkedIn guest).
-  JobSpy sources are best-effort: each site is queried separately with
-  pauses between calls, and the first failure benches that site for the
-  rest of the run (repeat hits against a 403 make blocks worse, not
-  better). If a site stays hostile, drop it via `jobspy.sites` in
+  JobSpy sources are best-effort: each site runs in its own thread and
+  is queried separately with pauses between its calls; an error benches
+  that site for the rest of the run (repeat hits against a 403 make
+  blocks worse, not better), and consecutive empty responses bench it
+  too. If a site stays hostile, drop it via `jobspy.sites` in
   secrets.json — ZipRecruiter inventory largely reaches you through
-  Adzuna anyway.
+  Adzuna anyway. `jobspy.results_per_site` tunes results per search
+  term (default 50).
+- Collection is concurrent: sources fetch in parallel (they hit
+  disjoint hosts) and results are ingested in ATS-first priority order,
+  so a run takes about as long as its slowest source. ATS board crawls
+  use a bounded thread pool per vendor (default 8, tune via
+  `{vendor: {workers: N}}` in secrets.json).
+- Aggregator queries are the deduped union of your profile's
+  search_terms and target_titles: word-order/word-form duplicates
+  collapse, and a term strictly narrower than another is dropped
+  (anything it matches, the broader term already matches). Board-crawl
+  title matching uses the same union, so a plain "QA Engineer" title
+  matches even when only target_titles mentions it. Remote-only
+  profiles now ask JobSpy for remote results explicitly, even when a
+  location is set, so the per-term result budget isn't wasted on
+  onsite roles the hard filter would drop.
 - The ATS registry grows itself several ways: any collected URL that
   reveals a greenhouse/lever/ashby/smartrecruiters board auto-registers
   that company (`companies discover` sweeps stored listings the same
@@ -190,4 +206,17 @@ refresh stored fields.
   embedding centroid of jobs you demonstrably wanted.
   `jobscout applications backfill` fetches real posting text for
   spreadsheet-imported applications with ATS links.
+- Semantic and history similarities are mapped through calibrated
+  cosine windows (raw MiniLM cosines cluster in a narrow band); skill
+  coverage saturates at your top-5 skills so a long skill list doesn't
+  crush the component. `score --rescore` refreshes mechanical
+  components but keeps LLM verdicts, re-blending instead of reverting.
+- A dealbreaker containing "clearance" uses a context-aware detector:
+  postings demanding an ACTIVE clearance are capped; "ability to
+  obtain", "clearance preferred", and clearance-holder perks pass.
+- The judge prompt includes a deterministic skill-overlap line (which
+  of your skills the posting actually names), so strengths/concerns are
+  anchored to the text. `learn` consolidates preference notes each run —
+  the LLM sees the notes on file and returns a merged set instead of
+  appending paraphrases forever.
 - No credentials are ever used for scraping; nothing logs into any site.

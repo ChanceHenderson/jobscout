@@ -3,13 +3,19 @@ they return with cross-source dedup.
 
 Each source runs independently and records a row in `runs`; an adapter
 blowing up (missing credentials, network down, site blocking) is captured
-as that run's error and the next source still executes. Sources run in
-canonical-priority order (ATS first), so most duplicates merge into the
-direct posting rather than needing promotion later.
+as that run's error and the next source still executes.
+
+Sources FETCH concurrently — they hit disjoint hosts, and the shared
+PoliteSession still paces per host — so wall time is the slowest source,
+not the sum. Everything stateful (normalize, dedup ingest, DB writes,
+board bookkeeping) stays on this thread, processed in canonical-priority
+order (ATS first) exactly as the old serial loop did, so most duplicates
+still merge into the direct posting rather than needing promotion later.
 """
 from __future__ import annotations
 
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from .db import Database
@@ -80,10 +86,13 @@ class CollectReport:
 
 # max ATS boards to crawl per source per collect; 0 = no cap (crawl the
 # whole registry). Boards are still ordered never-crawled/high-yield
-# first, so a cap (if set) works through them incrementally. At
-# ~1 req/sec/vendor an uncapped crawl of thousands takes a while — 404s
+# first, so a cap (if set) works through them incrementally. 404s
 # auto-disable as they're hit, so later runs get faster.
 CRAWL_CAP_PER_SOURCE = 0
+
+# sources fetching at once. Each source targets its own hosts, so this
+# doesn't concentrate load anywhere; it just bounds total threads.
+MAX_PARALLEL_SOURCES = 8
 
 
 def run_collect(db: Database, profile: Profile,
@@ -104,6 +113,9 @@ def run_collect(db: Database, profile: Profile,
     default_sources = [n for n, a in ADAPTERS.items() if not a.opt_in]
     ordered = sorted(sources or default_sources,
                      key=lambda n: source_priority(n))
+
+    # validate and instantiate everything on this thread first
+    tasks = []  # (name, result, adapter, companies)
     for name in ordered:
         if name not in ADAPTERS:
             report.results.append(SourceResult(name, error="unknown source"))
@@ -117,84 +129,106 @@ def run_collect(db: Database, profile: Profile,
             result.error = ("no companies registered — "
                             f"jobscout companies add {name} <slug>")
             continue
+        tasks.append((name, result, ADAPTERS[name](http), companies))
+    if not tasks:
+        return report
 
-        run_id = db.start_run(name)
-        adapter = ADAPTERS[name](http)
-        try:
-            listings = adapter.fetch(query, companies)
-            result.fetched = len(listings)
-            # matching-listings-per-company, for crawl-yield scheduling
-            per_company: dict[str, int] = {}
-            for lst in listings:
-                key = normalize_company(lst.company)
-                per_company[key] = per_company.get(key, 0) + 1
-            for listing in listings:
-                if not listing.url:
-                    continue
-                # every URL is a chance to learn a new ATS board — even
-                # ones we end up filtering or already have
-                result.discovered += discoverer.offer(
-                    [listing.url, *listing.alt_urls], listing.company)
-                # the seen cache makes repeat collects cheap: one PK lookup
-                # on the canonical key (session tokens stripped) and
-                # everything already processed (stored, merged, or filtered)
-                # is skipped. --refresh bypasses to update data.
-                url_key = canonical_url_key(listing.url)
-                if not refresh and db.is_seen(url_key):
-                    result.seen += 1
-                    continue
-                normalize_listing(listing)
-                if hard_filter_reason(listing, profile):
-                    db.mark_seen(url_key)
-                    result.filtered += 1
-                    continue
-                outcome = ingest(db, index, listing)
-                db.mark_seen(url_key)
-                if outcome == "new":
-                    result.inserted += 1
-                elif outcome == "merged":
-                    result.merged += 1
-                elif outcome == "promoted":
-                    result.promoted += 1
-                else:
-                    result.refreshed += 1
-            if name in ATS_SOURCES:
-                result.closed = _sweep_closed(db, adapter, name, companies)
-                dead = getattr(adapter, "dead_boards", set())
-                for co in companies:
-                    slug = co["slug"]
-                    # a definitive 404 means the board is gone — disable it
-                    # now instead of wasting two more crawl cycles (Common
-                    # Crawl slugs are historical, so many are dead)
-                    if slug in dead:
-                        db.set_company_active(name, slug, False)
-                        result.dead_disabled += 1
-                        continue
-                    fetched_ok = slug in adapter.board_urls
-                    # transient failures keep the 3-strike grace
-                    disabled = db.record_board_result(name, slug, fetched_ok)
-                    if disabled:
-                        print(f"  note: {name}:{slug} failed 3 collects in a "
-                              "row - disabled (jobscout companies enable to "
-                              "revive)")
-                    elif fetched_ok:
-                        # record how many matching listings it produced so
-                        # scheduling can prioritize fruitful boards
-                        yielded = per_company.get(
-                            normalize_company(co.get("name") or slug), 0)
-                        db.record_crawl_yield(name, slug, yielded)
-        except SourceUnavailable as e:
-            # not a crash — missing creds or an optional dependency; skip
-            # cleanly with a one-line note, no traceback
-            result.error = f"skipped: {e}"
-            print(f"  {name}: skipped ({e})", flush=True)
-        except Exception as e:  # noqa: BLE001 — one source must not kill the run
-            result.error = f"{type(e).__name__}: {e}"
-            traceback.print_exc()
-        db.finish_run(run_id, result.fetched, result.inserted,
-                      result.merged, result.error,
-                      filtered=result.filtered, seen=result.seen)
+    # launch every fetch, then consume the futures in priority order so
+    # ingest happens exactly as it did serially (ATS postings first)
+    with ThreadPoolExecutor(
+            max_workers=min(len(tasks), MAX_PARALLEL_SOURCES)) as ex:
+        run_ids = {}
+        futures = {}
+        for name, result, adapter, companies in tasks:
+            run_ids[name] = db.start_run(name)
+            futures[name] = ex.submit(adapter.fetch, query, companies)
+        for name, result, adapter, companies in tasks:
+            _ingest_source(db, profile, index, discoverer, refresh,
+                           name, result, adapter, companies, futures[name])
+            db.finish_run(run_ids[name], result.fetched, result.inserted,
+                          result.merged, result.error,
+                          filtered=result.filtered, seen=result.seen)
     return report
+
+
+def _ingest_source(db: Database, profile: Profile, index: DedupIndex,
+                   discoverer: Discoverer, refresh: bool,
+                   name: str, result: SourceResult, adapter,
+                   companies, future) -> None:
+    """Wait for one source's fetch and process its listings on the calling
+    (main) thread: discovery, seen-cache, normalize, hard filter, dedup
+    ingest, closed sweep, and board bookkeeping."""
+    try:
+        listings = future.result()
+        result.fetched = len(listings)
+        # matching-listings-per-company, for crawl-yield scheduling
+        per_company: dict[str, int] = {}
+        for lst in listings:
+            key = normalize_company(lst.company)
+            per_company[key] = per_company.get(key, 0) + 1
+        for listing in listings:
+            if not listing.url:
+                continue
+            # every URL is a chance to learn a new ATS board — even
+            # ones we end up filtering or already have
+            result.discovered += discoverer.offer(
+                [listing.url, *listing.alt_urls], listing.company)
+            # the seen cache makes repeat collects cheap: one PK lookup
+            # on the canonical key (session tokens stripped) and
+            # everything already processed (stored, merged, or filtered)
+            # is skipped. --refresh bypasses to update data.
+            url_key = canonical_url_key(listing.url)
+            if not refresh and db.is_seen(url_key):
+                result.seen += 1
+                continue
+            normalize_listing(listing)
+            if hard_filter_reason(listing, profile):
+                db.mark_seen(url_key)
+                result.filtered += 1
+                continue
+            outcome = ingest(db, index, listing)
+            db.mark_seen(url_key)
+            if outcome == "new":
+                result.inserted += 1
+            elif outcome == "merged":
+                result.merged += 1
+            elif outcome == "promoted":
+                result.promoted += 1
+            else:
+                result.refreshed += 1
+        if name in ATS_SOURCES:
+            result.closed = _sweep_closed(db, adapter, name, companies)
+            dead = getattr(adapter, "dead_boards", set())
+            for co in companies:
+                slug = co["slug"]
+                # a definitive 404 means the board is gone — disable it
+                # now instead of wasting two more crawl cycles (Common
+                # Crawl slugs are historical, so many are dead)
+                if slug in dead:
+                    db.set_company_active(name, slug, False)
+                    result.dead_disabled += 1
+                    continue
+                fetched_ok = slug in adapter.board_urls
+                # transient failures keep the 3-strike grace
+                disabled = db.record_board_result(name, slug, fetched_ok)
+                if disabled:
+                    print(f"  note: {name}:{slug} failed 3 collects in a "
+                          "row - disabled (jobscout companies enable to "
+                          "revive)")
+                elif fetched_ok:
+                    # record how many matching listings it produced so
+                    # scheduling can prioritize fruitful boards
+                    yielded = per_company.get(
+                        normalize_company(co.get("name") or slug), 0)
+                    db.record_crawl_yield(name, slug, yielded)
+    except SourceUnavailable as e:
+        # not a crash — missing creds or an optional dependency; skip
+        # cleanly with a one-line note, no traceback
+        result.error = f"skipped: {e}"
+        print(f"  {name}: skipped ({e})", flush=True)
+    except Exception as e:  # noqa: BLE001 — one source must not kill the run
+        result.error = f"{type(e).__name__}: {e}"
+        traceback.print_exc()
 
 
 def _sweep_closed(db: Database, adapter, source: str,

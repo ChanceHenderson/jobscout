@@ -5,11 +5,17 @@ Best-effort by design (agreed policy): polite volume, no auth, no
 countermeasure evasion. What politeness looks like here:
 - each site is queried SEPARATELY, so one site's block doesn't taint
   the others and we can stop bothering a site that says no;
-- an in-run circuit breaker: the first failure (or empty response) from
-  a site skips it for the rest of the run instead of hammering it once
-  per search term — repeated hits against a 403 is exactly what
-  scraper-detection heuristics escalate on;
-- a fixed pause between site calls;
+- an in-run circuit breaker: an exception from a site (403/blocked)
+  benches it for the rest of the run instead of hammering it once per
+  search term — repeated hits against a 403 is exactly what
+  scraper-detection heuristics escalate on. Empty responses get more
+  grace (a niche term legitimately returning nothing shouldn't cost the
+  whole run's LinkedIn coverage): a site is benched only after
+  EMPTY_BENCH_AFTER consecutive empties;
+- a fixed pause between consecutive calls to the SAME site. Sites are
+  independent services, so each runs in its own worker thread — pacing
+  per site is unchanged, but the run takes max(site) instead of
+  sum(site) wall time;
 - the site list is configurable (secrets.json "jobspy"."sites" or
   JOBSCOUT_JOBSPY_SITES) so a persistently hostile site — ZipRecruiter
   has been 403ing — can simply be dropped; Adzuna carries much of the
@@ -22,6 +28,7 @@ from __future__ import annotations
 
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable
 
 from ..config import get_secret
@@ -32,8 +39,9 @@ from .base import (SearchQuery, SourceAdapter, SourceUnavailable,
 DEFAULT_SITES = "indeed,google,zip_recruiter,linkedin"
 
 DEFAULT_HOURS_OLD = 72  # when the profile doesn't set a window
-RESULTS_PER_SITE = 25   # per search term — keep volume polite
-PAUSE_BETWEEN_CALLS = 8.0  # seconds between site queries
+RESULTS_PER_SITE = 50   # per search term (secrets.json jobspy.results_per_site)
+PAUSE_BETWEEN_CALLS = 8.0  # seconds between queries to the same site
+EMPTY_BENCH_AFTER = 2   # consecutive empty responses before benching a site
 
 
 def _annualize(amount, interval: str):
@@ -52,6 +60,12 @@ class JobSpyAdapter(SourceAdapter):
         raw = get_secret("jobspy", "sites", "JOBSCOUT_JOBSPY_SITES",
                          DEFAULT_SITES)
         self.sites = [s.strip() for s in raw.split(",") if s.strip()]
+        try:
+            self.results_per_site = int(get_secret(
+                "jobspy", "results_per_site", "JOBSCOUT_JOBSPY_RESULTS",
+                str(RESULTS_PER_SITE)))
+        except ValueError:
+            self.results_per_site = RESULTS_PER_SITE
 
     def fetch(self, query: SearchQuery,
               companies: Iterable[dict] = ()) -> list[Listing]:
@@ -62,46 +76,79 @@ class JobSpyAdapter(SourceAdapter):
                 "python-jobspy not installed — pip install -e .[collect]"
             ) from e
 
+        terms = query.terms or [""]
+        # one worker per site: each thread paces its own site with
+        # PAUSE_BETWEEN_CALLS, so no site sees a different request pattern
+        # than the old serial loop — the sites just run side by side
+        rows_by_site: dict[str, list[dict]] = {}
+        with ThreadPoolExecutor(max_workers=max(1, len(self.sites))) as ex:
+            futures = {
+                site: ex.submit(self._site_rows, scrape_jobs, site, terms,
+                                query)
+                for site in self.sites}
+            for site, fut in futures.items():
+                rows_by_site[site] = fut.result()
+
+        # merge on the main thread in configured site order (deterministic)
+        out: list[Listing] = []
+        seen: set[str] = set()
+        for site in self.sites:
+            out.extend(self._to_listings(rows_by_site.get(site, []), seen))
+        return out
+
+    def _site_rows(self, scrape_jobs, site: str, terms: list[str],
+                   query: SearchQuery) -> list[dict]:
+        """All of one site's raw result rows (worker thread; touches no
+        shared state). Stops early — benched — on the first exception or
+        after EMPTY_BENCH_AFTER consecutive empty responses."""
         location = query.locations[0] if query.locations else "USA"
         hours_old = (query.max_age_days * 24 if query.max_age_days
                      else DEFAULT_HOURS_OLD)
-        out: list[Listing] = []
-        seen: set[str] = set()
-        benched: set[str] = set()   # sites that failed this run
+        # ask for remote when the profile is remote-only, even with a
+        # location set — otherwise the per-term result budget fills with
+        # onsite roles the hard filter throws away anyway
+        is_remote = query.remote_only or (query.remote_ok
+                                          and not query.locations)
+        rows_all: list[dict] = []
+        empties = 0
         first_call = True
-
-        for term in query.terms or [""]:
-            for site in self.sites:
-                if site in benched:
-                    continue
-                if not first_call:
-                    time.sleep(PAUSE_BETWEEN_CALLS)
-                first_call = False
-                try:
-                    df = scrape_jobs(
-                        site_name=[site],
-                        search_term=term,
-                        google_search_term=f"{term} jobs in {location}",
-                        location=location,
-                        results_wanted=RESULTS_PER_SITE,
-                        hours_old=hours_old,
-                        is_remote=query.remote_ok and not query.locations,
-                        country_indeed="USA",
-                        verbose=0,
-                    )
-                    rows = df.to_dict("records")
-                except Exception:  # noqa: BLE001 — blocked/network/parse
-                    benched.add(site)
-                    print(f"  jobspy: {site} failed — skipping it for the "
-                          "rest of this run")
-                    continue
-                if not rows:
-                    # empty could be legit, but repeating the same empty
-                    # query per term only builds a bursty request pattern
-                    benched.add(site)
-                    continue
-                out.extend(self._to_listings(rows, seen))
-        return out
+        for term in terms:
+            if not first_call:
+                time.sleep(PAUSE_BETWEEN_CALLS)
+            first_call = False
+            try:
+                df = scrape_jobs(
+                    site_name=[site],
+                    search_term=term,
+                    google_search_term=(
+                        f"{term} {'remote ' if is_remote else ''}"
+                        f"jobs in {location}"),
+                    location=location,
+                    results_wanted=self.results_per_site,
+                    hours_old=hours_old,
+                    is_remote=is_remote,
+                    country_indeed="USA",
+                    verbose=0,
+                )
+                rows = df.to_dict("records")
+            except Exception:  # noqa: BLE001 — blocked/network/parse
+                print(f"  jobspy: {site} failed — skipping it for the "
+                      "rest of this run")
+                break
+            if not rows:
+                empties += 1
+                if empties >= EMPTY_BENCH_AFTER:
+                    # consistently empty looks like a soft block —
+                    # repeating the query per term only builds a bursty
+                    # request pattern
+                    print(f"  jobspy: {site} returned nothing {empties} "
+                          "times in a row — skipping it for the rest of "
+                          "this run")
+                    break
+                continue
+            empties = 0
+            rows_all.extend(rows)
+        return rows_all
 
     def _to_listings(self, rows: list[dict], seen: set[str]) -> list[Listing]:
         out: list[Listing] = []

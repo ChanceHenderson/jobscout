@@ -4,15 +4,19 @@ Public JSON endpoint per company, no auth:
     https://api.lever.co/v0/postings/{slug}?mode=json
 Returns all published postings; titles filtered client-side. Some postings
 carry a salaryRange block.
+
+Boards are fetched by the bounded thread pool in SourceAdapter._parallel
+(workers override via secrets.json lever.workers) and parsed on the main
+thread; 404s flag dead_boards for immediate disable.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Iterable
+from typing import Iterable, Optional
 
 from ..models import Listing
-from .base import (SearchQuery, SourceAdapter, detect_arrangement,
-                   title_matches)
+from .base import (SearchQuery, SourceAdapter, board_workers,
+                   detect_arrangement, title_matches)
 
 POSTINGS_URL = "https://api.lever.co/v0/postings/{slug}"
 
@@ -20,16 +24,28 @@ POSTINGS_URL = "https://api.lever.co/v0/postings/{slug}"
 class LeverAdapter(SourceAdapter):
     name = "lever"
 
+    def __init__(self, http=None):
+        super().__init__(http)
+        self.workers = board_workers(self.name)
+
+    def _board_json(self, session, slug: str
+                    ) -> tuple[Optional[list], Optional[int]]:
+        return self._session_json(session, POSTINGS_URL.format(slug=slug),
+                                  params={"mode": "json"})
+
     def fetch(self, query: SearchQuery,
               companies: Iterable[dict] = ()) -> list[Listing]:
+        from ..normalize import canonical_url_key
         out: list[Listing] = []
-        for co in companies:
-            data = self.http.get_json(
-                POSTINGS_URL.format(slug=co["slug"]), params={"mode": "json"}
-            )
+        for co, res in self._parallel(
+                list(companies),
+                lambda session, c: self._board_json(session, c["slug"]),
+                self.workers):
+            data, status = res if res is not None else (None, None)
             if not isinstance(data, list):
+                if status == 404:
+                    self.dead_boards.add(co["slug"])
                 continue
-            from ..normalize import canonical_url_key
             self.board_urls[co["slug"]] = {
                 canonical_url_key(j.get("hostedUrl", "")) for j in data}
             company_name = co.get("name") or co["slug"]

@@ -257,6 +257,55 @@ def test_learn_with_llm():
     print("learn with llm OK")
 
 
+def test_learn_heals_noise_terms():
+    """Polluted keyword weights from before the stopword expansion (apply-
+    flow boilerplate like 'via jobscout', arrangement words learned with
+    the wrong sign) are dropped on the next learn run, not just decayed."""
+    path = _tmp_db()
+    with Database(path) as db:
+        profile = Profile(name="T", keyword_weights={
+            "via jobscout": 0.3, "more": -0.3, "remote": -0.3,
+            "kafka": 0.2})
+        db.save_profile(profile)
+        lid, _ = db.upsert_listing(L(url="https://x.example/a"))
+        db.add_feedback(lid, "interested", "")
+        learn(db, profile, client=None)
+        w = profile.keyword_weights
+        assert "via jobscout" not in w and "more" not in w
+        assert "remote" not in w          # arrangement scoring owns this
+        assert abs(w["kafka"] - 0.2 * 0.95) < 1e-9   # real term just decays
+    os.unlink(path)
+    print("learn heals noise terms OK")
+
+
+def test_learn_notes_consolidation():
+    """The LLM sees the notes on file and returns the consolidated set,
+    which replaces the old list — paraphrase pile-up stops growing."""
+    path = _tmp_db()
+    with Database(path) as db:
+        profile = Profile(name="T", learned_notes=[
+            "prefers remote work arrangements",
+            "prefers remote or flexible work arrangements",
+            "dislikes on-site or hybrid work models"])
+        db.save_profile(profile)
+        lid, _ = db.upsert_listing(L(url="https://x.example/a"))
+        db.add_feedback(lid, "interested", "nice infra role")
+        client = FakeClient(learn_out={
+            "liked_terms": [], "disliked_terms": [],
+            "notes": ["remote-only; rejects onsite and hybrid",
+                      "leans infrastructure-heavy"]})
+        report = learn(db, profile, client)
+        assert profile.learned_notes == [
+            "remote-only; rejects onsite and hybrid",
+            "leans infrastructure-heavy"]
+        assert report.notes_added == profile.learned_notes
+        # the existing notes were shown to the model for consolidation
+        assert "notes already on file" in client.prompts[0].lower()
+        assert "prefers remote work arrangements" in client.prompts[0]
+    os.unlink(path)
+    print("learn notes consolidation OK")
+
+
 def test_profile_roundtrip_notes():
     p = Profile(name="T", learned_notes=["a note"],
                 keyword_weights={"kafka": 0.1})
@@ -272,5 +321,7 @@ test_remote_con_filter()
 test_extract_terms()
 test_learn_deterministic()
 test_learn_with_llm()
+test_learn_heals_noise_terms()
+test_learn_notes_consolidation()
 test_profile_roundtrip_notes()
 print("ALL PHASE 6 TESTS PASSED")

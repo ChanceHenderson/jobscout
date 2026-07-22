@@ -100,6 +100,56 @@ def test_dealbreakers():
     print("dealbreakers OK")
 
 
+def test_clearance_detection():
+    """Clearance dealbreakers use a real detector: postings demanding an
+    ACTIVE clearance hit; 'ability to obtain' or 'no clearance required'
+    don't — those are open to an uncleared candidate."""
+    from jobscout.scoring import clearance_required
+    hit = [
+        "Must hold an active TS/SCI clearance.",
+        "Requires a current Secret security clearance.",
+        "Active DoD clearance required for this role.",
+        "Security clearance is required.",
+        "You have a Top Secret clearance.",
+    ]
+    miss = [
+        "Ability to obtain a security clearance is a plus.",
+        "Must be eligible to obtain a Secret clearance.",
+        "No security clearance required.",
+        "Security clearance is not required for this position.",
+        "We build clear and simple APIs.",
+    ]
+    for text in hit:
+        assert clearance_required(text), f"should hit: {text}"
+    for text in miss:
+        assert not clearance_required(text), f"should miss: {text}"
+    # dealbreaker_hit routes clearance terms through the detector
+    assert dealbreaker_hit(
+        L(description="Ability to obtain a security clearance a plus."),
+        PROFILE) == ""
+    assert dealbreaker_hit(
+        L(description="Must hold an active Top Secret clearance."),
+        PROFILE) == "security clearance"
+    print("clearance detection OK")
+
+
+def test_skills_saturation():
+    """A long skill list must not crush the component: matching several of
+    the strongest skills counts as full coverage even when the profile
+    lists dozens the posting never would."""
+    from jobscout.models import SkillEntry
+    many = Profile(skills=[SkillEntry(f"skill{i}", 5) for i in range(20)]
+                   + [SkillEntry("python", 5), SkillEntry("django", 5),
+                      SkillEntry("docker", 5), SkillEntry("linux", 5),
+                      SkillEntry("git", 5)])
+    s = score_skills(
+        L(description="python django docker linux git shop"), many)
+    assert s == 1.0, f"five top-weight matches should saturate, got {s}"
+    s2 = score_skills(L(description="python only here"), many)
+    assert abs(s2 - 0.2) < 1e-6   # 5 of top-5 weight 25
+    print("skills saturation OK")
+
+
 def test_combine():
     # full components
     c = {"title": 1.0, "skills": 0.5, "salary": 1.0, "arrangement": 1.0,
@@ -126,7 +176,7 @@ class FakeEmbedder:
     def profile_text(profile):
         return profile.narrative
 
-    def similarity(self, profile_vec, listing):
+    def similarity(self, profile_vec, listing, window=None):
         return 0.95 if "pipelines" in listing.description else 0.2
 
 
@@ -195,7 +245,35 @@ test_skills()
 test_salary()
 test_arrangement_location()
 test_keywords()
+def test_rescore_preserves_judge():
+    """--rescore refreshes the mechanical components but must not revert
+    a judged listing to mechanical-only: the LLM fit re-blends against
+    the new mech score and the judge's rationale survives."""
+    from jobscout.judge import JUDGE_BLEND
+    fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd); os.unlink(path)
+    with Database(path) as db:
+        db.save_profile(PROFILE)
+        lid, _ = db.upsert_listing(L(url="https://x.example/judged",
+                                     arrangement="remote"))
+        db.update_score(lid, 0.62, {"title": 1.0, "mech": 0.7, "llm": 0.9},
+                        "Apply today.", pros=["good stack"], cons=[])
+        report = score_listings(db, db.load_profile(), rescore=True)
+        assert report.scored == 1
+        got = db.get_listing(lid)
+        assert got.score_breakdown["llm"] == 0.9
+        mech = got.score_breakdown["mech"]
+        assert got.score == round((1 - JUDGE_BLEND) * mech
+                                  + JUDGE_BLEND * 0.9, 4)
+        assert got.rationale == "Apply today."
+        assert got.pros == ["good stack"]
+    os.unlink(path)
+    print("rescore preserves judge OK")
+
+
 test_dealbreakers()
+test_clearance_detection()
+test_skills_saturation()
+test_rescore_preserves_judge()
 test_combine()
 test_pipeline()
 test_embedding_cache()

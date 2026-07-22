@@ -145,9 +145,11 @@ def test_cover_letter_plumbing():
 
 
 def test_jobspy_circuit_breaker():
-    """One failure (or empty response) benches a site for the whole run
-    instead of re-hitting it per search term — repeat requests against a
-    403 escalate blocks."""
+    """An exception benches a site for the whole run instead of re-hitting
+    it per search term — repeat requests against a 403 escalate blocks.
+    Empty responses get EMPTY_BENCH_AFTER consecutive tries of grace (a
+    niche term legitimately returning nothing must not cost the run's
+    whole coverage of that site)."""
     import sys
     import types
     from jobscout.sources import jobspy_source
@@ -182,15 +184,16 @@ def test_jobspy_circuit_breaker():
     try:
         adapter = jobspy_source.JobSpyAdapter()
         got = adapter.fetch(SearchQuery(
-            terms=["data engineer", "platform engineer"]))
+            terms=["data engineer", "platform engineer", "etl developer"]))
         per_site = {}
         for site, _ in calls:
             per_site[site] = per_site.get(site, 0) + 1
         assert per_site["zip_recruiter"] == 1     # benched after the 403
-        assert per_site["linkedin"] == 1          # benched after empty
-        assert per_site["indeed"] == 2            # healthy sites: per term
-        assert per_site["google"] == 2
-        assert len(got) == 4                      # indeed+google × 2 terms
+        # benched after EMPTY_BENCH_AFTER consecutive empties, not the first
+        assert per_site["linkedin"] == jobspy_source.EMPTY_BENCH_AFTER
+        assert per_site["indeed"] == 3            # healthy sites: per term
+        assert per_site["google"] == 3
+        assert len(got) == 6                      # indeed+google × 3 terms
     finally:
         jobspy_source.PAUSE_BETWEEN_CALLS = old_pause
         if old_mod is not None:

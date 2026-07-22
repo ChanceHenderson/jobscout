@@ -40,6 +40,21 @@ HISTORY_MIN_DESC = 100
 DEALBREAKER_CAP = 0.15
 EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
+# a listing matching this many of the profile's strongest skills counts as
+# full skill coverage — postings list a handful of tools, so dividing by a
+# 30-skill profile's total weight just pins the component near zero
+SKILLS_SATURATION_TOP_N = 5
+
+# raw-cosine windows mapped to [0, 1] per semantic component. MiniLM
+# cosines cluster tightly (profile-vs-listing ~0.0-0.6; listing-vs-listing
+# centroids higher, ~0.3-0.8); the old (cos+1)/2 mapping compressed the
+# entire corpus into a ~0.04-stdev band with no ranking power. Windows
+# calibrated from the observed distribution over ~1500 stored listings.
+SIM_WINDOWS = {
+    "semantic": (0.05, 0.60),
+    "history": (0.30, 0.85),
+}
+
 _GENERIC_US = {"us", "usa", "united states", "anywhere", "nationwide"}
 
 
@@ -60,16 +75,23 @@ def _skill_present(name: str, text: str) -> bool:
 
 
 def score_skills(listing: Listing, profile: Profile) -> Optional[float]:
+    """Weighted skill coverage, saturating at the profile's top-N skills:
+    a posting that names several of the user's strongest skills is a full
+    match even if the profile lists thirty. (Normalizing by every skill
+    punished thorough profiles — no job posting mentions Vim AND SVN AND
+    SOAP, so the component sat near zero for everything.)"""
     if not profile.skills:
         return None
     text = f"{listing.title}\n{listing.description}".lower()
-    total = matched = 0.0
-    for s in profile.skills:
-        weight = s.proficiency * (1.0 if s.enjoys else 0.3)
-        total += weight
-        if _skill_present(s.name, text):
-            matched += weight
-    return matched / total if total else None
+    weights = sorted((s.proficiency * (1.0 if s.enjoys else 0.3)
+                      for s in profile.skills), reverse=True)
+    saturation = sum(weights[:SKILLS_SATURATION_TOP_N])
+    if not saturation:
+        return None
+    matched = sum(s.proficiency * (1.0 if s.enjoys else 0.3)
+                  for s in profile.skills
+                  if _skill_present(s.name, text))
+    return min(1.0, matched / saturation)
 
 
 def score_salary(listing: Listing, profile: Profile) -> Optional[float]:
@@ -118,12 +140,66 @@ def score_keywords(listing: Listing, profile: Profile) -> Optional[float]:
     return max(0.0, min(1.0, 0.5 + total))
 
 
+# "must hold an active TS/SCI" is a hard no for someone without one;
+# "ability to obtain a clearance" is not — employers sponsor those. The
+# naive substring match can't tell them apart (and fires on "no clearance
+# required"), so clearance-flavored dealbreakers get a real detector.
+# Strong demands name an existing credential; the weak "clearance
+# required" phrasing only counts when no waiver softens it.
+_CLEARANCE_STRONG_RE = re.compile(
+    r"(?:active|current)\s+(?:[\w/-]+\s+){0,3}clearance"
+    r"|(?:must|required to)\s+(?:currently\s+)?(?:hold|possess|have)"
+    r"[^.\n]{0,40}clearance"
+    r"|\bts/sci\b|\btop\s+secret\b",
+    re.I)
+_CLEARANCE_WEAK_RE = re.compile(
+    r"clearance\s+(?:is\s+)?required", re.I)
+_CLEARANCE_WAIVED_RE = re.compile(
+    r"(?:no|without)\s+(?:security\s+)?clearance"
+    r"|clearance\s+(?:is\s+)?not\s+required"
+    r"|(?:able|ability|eligible|eligibility|willing(?:ness)?)\s+to\s+obtain",
+    re.I)
+# context that neutralizes a strong match (windows around the match):
+# "ability to obtain and maintain an Active Top Secret" is a sponsorship
+# track, not a demand; "active Secret Clearance is preferred" and "those
+# with an active clearance will receive a 10% differential" are perks
+_CLEARANCE_OBTAIN_BEFORE_RE = re.compile(
+    r"obtain|pursu|sponsor|may require", re.I)
+_CLEARANCE_SOFT_AFTER_RE = re.compile(
+    r"preferred|a plus|desired|nice to have|receive|differential|bonus",
+    re.I)
+
+
+def clearance_required(text: str) -> bool:
+    """True when the posting demands an EXISTING security clearance.
+    Obtain-and-maintain sponsorship tracks, 'clearance preferred', and
+    clearance-holder perks don't count — an uncleared candidate can still
+    apply to those. Calibrated against real defense-adjacent postings."""
+    for m in _CLEARANCE_STRONG_RE.finditer(text):
+        before = text[max(0, m.start() - 60):m.start()]
+        after = text[m.end():m.end() + 40]
+        if _CLEARANCE_OBTAIN_BEFORE_RE.search(before):
+            continue
+        if _CLEARANCE_SOFT_AFTER_RE.search(after):
+            continue
+        return True
+    return bool(_CLEARANCE_WEAK_RE.search(text)
+                and not _CLEARANCE_WAIVED_RE.search(text))
+
+
 def dealbreaker_hit(listing: Listing, profile: Profile) -> str:
     """Return the matched dealbreaker/excluded-industry term, or ''."""
     text = f"{listing.title}\n{listing.description}".lower()
     for term in list(profile.dealbreakers) + list(profile.industries_excluded):
         t = term.lower().strip()
-        if t and t in text:
+        if not t:
+            continue
+        if "clearance" in t:
+            if clearance_required(text) or (
+                    t in text and not _CLEARANCE_WAIVED_RE.search(text)):
+                return term
+            continue
+        if t in text:
             return term
     return ""
 
@@ -191,9 +267,32 @@ class Embedder:
                                vec.tobytes())
         return vec
 
-    def similarity(self, profile_vec, listing: Listing) -> float:
+    def warm_cache(self, listings: list[Listing], batch_size: int = 64) -> int:
+        """Embed every uncached listing in batches (one encode call per
+        batch instead of per listing — the difference between seconds and
+        minutes on a big collect). Returns how many were embedded."""
+        missing = [l for l in listings
+                   if self.db.get_embedding(l.listing_id,
+                                            self.model_name) is None]
+        for start in range(0, len(missing), batch_size):
+            batch = missing[start:start + batch_size]
+            vecs = self.model.encode([self.listing_text(l) for l in batch],
+                                     normalize_embeddings=True)
+            for l, vec in zip(batch, vecs):
+                self.db.save_embedding(
+                    l.listing_id, self.model_name,
+                    vec.astype(self._np.float32).tobytes())
+        return len(missing)
+
+    def similarity(self, profile_vec, listing: Listing,
+                   window: tuple[float, float] = SIM_WINDOWS["semantic"]
+                   ) -> float:
+        """Cosine similarity mapped through a calibrated window to [0, 1].
+        Raw cosines over real corpora occupy a narrow band; stretching
+        that band restores ranking power (see SIM_WINDOWS)."""
         sim = float(profile_vec @ self.listing_vector(listing))
-        return max(0.0, min(1.0, (sim + 1) / 2))  # cosine → [0, 1]
+        lo, hi = window
+        return max(0.0, min(1.0, (sim - lo) / (hi - lo)))
 
     def centroid(self, listings: list[Listing]):
         """Normalized mean vector of the given listings, or None."""
@@ -262,13 +361,17 @@ def score_listings(db: Database, profile: Profile,
     profile_vec = None
     if embedder is not None:
         profile_vec = embedder._embed(Embedder.profile_text(profile))
+        if hasattr(embedder, "warm_cache"):
+            embedder.warm_cache(listings)  # batch-embed the uncached ones
 
     for l in listings:
         components = deterministic_components(l, profile)
         if embedder is not None:
-            components["semantic"] = embedder.similarity(profile_vec, l)
+            components["semantic"] = embedder.similarity(
+                profile_vec, l, window=SIM_WINDOWS["semantic"])
             if history_vec is not None:
-                components["history"] = embedder.similarity(history_vec, l)
+                components["history"] = embedder.similarity(
+                    history_vec, l, window=SIM_WINDOWS["history"])
         score = combine(components)
         rationale = ""
         hit = dealbreaker_hit(l, profile)
@@ -278,6 +381,20 @@ def score_listings(db: Database, profile: Profile,
             report.dealbreakers += 1
         breakdown = {k: round(v, 4) for k, v in components.items()
                      if v is not None}
+        # a rescore must not throw away an LLM verdict: keep the judge's
+        # fit score and re-blend it against the fresh mechanical score
+        # (and keep its rationale) instead of silently reverting the row
+        # to mechanical-only
+        llm_fit = (l.score_breakdown or {}).get("llm")
+        if llm_fit is not None and not hit:
+            from .judge import JUDGE_BLEND
+            breakdown["mech"] = round(score, 4)
+            breakdown["llm"] = llm_fit
+            # blend from the rounded mech — the same value a later
+            # --rejudge blends against, so the two paths agree
+            score = ((1 - JUDGE_BLEND) * breakdown["mech"]
+                     + JUDGE_BLEND * llm_fit)
+            rationale = l.rationale
         db.update_score(l.listing_id, round(score, 4), breakdown, rationale)
         if not l.resume:  # first scoring decides the resume suggestion
             from .autofill import suggest_resume
